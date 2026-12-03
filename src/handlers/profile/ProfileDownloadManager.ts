@@ -1,5 +1,5 @@
 import { Emitter } from "../../core/Emitter"
-import { archiveWriteError, batchDestination, type ArchiveBatch } from "../../core/download/BatchArchive"
+import { ArchiveSettingsUnavailable, archiveWriteError, batchDestination, type ArchiveBatch } from "../../core/download/BatchArchive"
 import { ArchivePathError } from "../../core/download/ArchivePathTemplate"
 import { backupArchiveAfterBatch } from "../../core/download/ArchiveBackup"
 import { ProfileDownloadState, type ProfileState } from "../../core/download/ProfileDownloadState"
@@ -448,7 +448,11 @@ export class ProfileDownloadManager extends Emitter<Events> {
     this.jobEndRequested = false
     this.emit("stateChanged", this)
     try {
-      const destination = await this.destination.batch(this.destination.forceNextBatch)
+      const destination = await this.destination.batch(this.destination.forceNextBatch).catch((error) => {
+        if (!(error instanceof ArchiveSettingsUnavailable)) throw error
+        return confirm(error.message + "是否仅对本批使用原下载方式？") ? undefined : false
+      })
+      if (destination === false) return
       const sameDestination = destination && destination.directory.id === this.pausedArchive?.directory.id && destination.template === this.pausedArchive.template
       const archive = resuming && sameDestination ? this.pausedArchive : destination
       this.pausedArchive = archive

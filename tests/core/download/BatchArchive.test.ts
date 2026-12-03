@@ -8,6 +8,8 @@ import { Downloader } from "../../../src/core/download/Downloader"
 import { Config } from "../../../src/core/Config"
 import { MediaHandler } from "../../../src/handlers/MediaHandler"
 import { archivePath } from "../../../src/core/download/ArchivePathTemplate"
+import { ProfileDownloadState } from "../../../src/core/download/ProfileDownloadState"
+import { ProfileDownloadManager } from "../../../src/handlers/profile/ProfileDownloadManager"
 
 const directoryId = "00000000-0000-4000-a000-000000000001"
 const image = { workId: "1", kind: "image", index: 1 } as const
@@ -117,6 +119,7 @@ describe("batch archive", () => {
   afterEach(async () => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
+    vi.useRealTimers()
     await rm(folder, { recursive: true })
   })
 
@@ -159,6 +162,34 @@ describe("batch archive", () => {
     }
     expect(() => archivePath("${uid}", {})).toThrow("uid")
     expect(archivePath("固定目录\\${nickname}", { authorInfo: { nickname: "name/other" } })).toEqual(["固定目录", "name_other"])
+  })
+
+  it("continues in the original download mode only with confirmation when archive storage cannot be read", async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal("window", { showDirectoryPicker: picker, addEventListener() {} })
+    vi.spyOn(ProfileDownloadState, "migrateLegacyStorage").mockResolvedValue()
+    vi.spyOn(ProfileDownloadState, "pruneOldStates").mockResolvedValue()
+    const service = { isProfilePage: () => true, getProfileContext: () => ({ profileKey: "fixture" }) }
+    const handler = new MediaHandler(new Downloader())
+    const manager = new ProfileDownloadManager({ mediaHandler: handler, dataService: service as never })
+    manager.jobState = ProfileDownloadState.create_default(service.getProfileContext())
+    const run = vi.spyOn(manager as unknown as { _runDownloadLoop: () => Promise<void> }, "_runDownloadLoop").mockResolvedValue()
+    const destination = new BatchDestination(history)
+    const destinationBatch = vi.spyOn(manager.destination, "batch").mockImplementation((force) => destination.batch(force))
+    vi.mocked(history.setting).mockRejectedValue(new Error("Storage unavailable"))
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true)
+    vi.stubGlobal("confirm", confirm)
+
+    await manager.startJob()
+    expect(run).not.toHaveBeenCalled()
+    expect(handler.downloading).toBe(false)
+    await manager.startJob()
+    expect(run).toHaveBeenCalledExactlyOnceWith(undefined)
+    expect(confirm).toHaveBeenCalledTimes(2)
+
+    destinationBatch.mockRejectedValue(new Error(DIRECTORY_PERMISSION_ERROR))
+    await expect(manager.startJob()).rejects.toThrow(DIRECTORY_PERMISSION_ERROR)
+    expect(confirm).toHaveBeenCalledTimes(2)
   })
 
   it("saves a mixed album to a single directory and fetches only the missing item on retry", async () => {

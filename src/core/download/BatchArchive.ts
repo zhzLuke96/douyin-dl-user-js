@@ -15,6 +15,7 @@ const LOCK = "dy-dl-local-archive"
 const READ_WRITE = { mode: "readwrite" } as const
 
 export const DIRECTORY_PERMISSION_ERROR = "保存目录没有写入权限，请重新授权或选择目录。"
+export class ArchiveSettingsUnavailable extends Error {}
 
 function directoryPicker() {
   const page = typeof unsafeWindow === "undefined" ? window : unsafeWindow
@@ -252,7 +253,9 @@ export class BatchDestination extends Emitter<{ changed: [] }> {
   }
 
   async batch(force: boolean): Promise<ArchiveBatch | undefined> {
-    const { enabled, template, root } = await this.read()
+    const settings = await this.read().catch(() => undefined)
+    if (!settings) throw new ArchiveSettingsUnavailable("无法读取本地保存目录设置。")
+    const { enabled, template, root } = settings
     if (!enabled) return
     const problem = !this.supported ? "当前浏览器不支持本地保存目录。" : !root ? "无法找到已配置的根目录。" : await ensureWritable(root.handle).then(() => "", archiveWriteError)
     if (problem || !root) {
