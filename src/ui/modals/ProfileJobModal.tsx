@@ -621,7 +621,7 @@ export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManag
           </button>
         </div>
 
-        <BatchDestinationControls manager={downloadManager} buttonClass={s.btn} />
+        <BatchDestinationControls manager={downloadManager} />
 
         {activeTab === "list" ? (
           <>

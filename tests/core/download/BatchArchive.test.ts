@@ -7,7 +7,7 @@ import { ArchiveBatch, BatchDestination, DIRECTORY_PERMISSION_ERROR } from "../.
 import { Downloader } from "../../../src/core/download/Downloader"
 import { Config } from "../../../src/core/Config"
 import { MediaHandler } from "../../../src/handlers/MediaHandler"
-import { archiveAuthorDirectory } from "../../../src/utils/authorDirectory"
+import { archivePath } from "../../../src/core/download/ArchivePathTemplate"
 
 const directoryId = "00000000-0000-4000-a000-000000000001"
 const image = { workId: "1", kind: "image", index: 1 } as const
@@ -62,34 +62,32 @@ describe("batch archive", () => {
       removeEntry: async (name: string) => rm(join(folder, name)),
     } as unknown as FileSystemDirectoryHandle
     const children = new Map<string, FileSystemDirectoryHandle>()
-    root = {
-      ...subdirectory,
-      name: "creator",
-      isSameEntry: async (handle: FileSystemHandle) => handle === root,
-      resolve: async (handle: FileSystemHandle) => (handle === subdirectory ? ["theme"] : null),
-      getDirectoryHandle: async (name: string) => {
-        const prior = children.get(name)
-        if (prior) return prior
-        const path = join(folder, name)
-        await mkdir(path)
-        const child = {
-          ...subdirectory,
-          name,
-          isSameEntry: async (handle: FileSystemHandle) => handle === child,
-          getFileHandle: getFileHandle(path),
-          removeEntry: async (name: string) => rm(join(path, name)),
-        } as unknown as FileSystemDirectoryHandle
-        children.set(name, child)
-        return child
-      },
-    } as unknown as FileSystemDirectoryHandle
+    const makeDirectory = (name: string, base: string): FileSystemDirectoryHandle => {
+      const directory = {
+        ...subdirectory,
+        name,
+        isSameEntry: async (handle: FileSystemHandle) => handle === directory,
+        getFileHandle: getFileHandle(base),
+        removeEntry: async (entry: string) => rm(join(base, entry)),
+        getDirectoryHandle: async (entry: string) => {
+          const path = join(base, entry)
+          const prior = children.get(path)
+          if (prior) return prior
+          await mkdir(path)
+          const child = makeDirectory(entry, path)
+          children.set(path, child)
+          return child
+        },
+      } as unknown as FileSystemDirectoryHandle
+      return directory
+    }
+    root = makeDirectory("creator", folder)
     const directories = new Map()
     const settings = new Map()
     history = new ArchiveHistory()
     vi.spyOn(history, "directories").mockImplementation(async () => [...directories.values()])
-    vi.spyOn(history, "saveDirectory").mockImplementation(async (directory, remember) => {
+    vi.spyOn(history, "saveDirectory").mockImplementation(async (directory) => {
       directories.set(directory.id, directory)
-      if (remember) settings.set("root", directory.id)
     })
     vi.spyOn(history, "directory").mockImplementation(async (id) => directories.get(id))
     vi.spyOn(history, "setting").mockImplementation(async (key) => settings.get(key))
@@ -102,8 +100,6 @@ describe("batch archive", () => {
     vi.spyOn(history, "forMedia").mockImplementation(async (media) =>
       records.filter((item) => item.workId === media.workId && item.kind === media.kind && item.index === media.index),
     )
-    const session = new Map()
-    vi.stubGlobal("sessionStorage", { getItem: session.get.bind(session), setItem: session.set.bind(session), removeItem: session.delete.bind(session) })
     picker = vi.fn()
     vi.stubGlobal("window", { showDirectoryPicker: picker })
     let lock: Promise<unknown> = Promise.resolve()
@@ -128,45 +124,41 @@ describe("batch archive", () => {
     return new ArchiveBatch({ id: directoryId, label: "theme", handle: subdirectory }, force, history)
   }
 
-  it("remembers the root, selects a child, and restores it after a page reload", async () => {
+  it("reuses the configured root and template after a reload without reopening the picker", async () => {
     const destination = new BatchDestination(history)
-    await destination.initialize()
-    picker.mockResolvedValueOnce(root).mockResolvedValueOnce(subdirectory)
-    await destination.select(false)
-    await destination.select(true)
-    expect(picker).toHaveBeenLastCalledWith({ mode: "readwrite", startIn: root })
-    const archive = await destination.batch(false)
-    expect(archive?.directory.label).toBe("creator / theme")
+    await expect(destination.batch(false)).resolves.toBeUndefined()
+    picker.mockResolvedValueOnce(root)
+    const chosen = await destination.chooseRoot()
+    await destination.save({ root: chosen, enabled: true, template: "artists/${user_dir}" })
     const reload = new BatchDestination(history)
-    expect((await reload.batch(false))?.directory.id).toBe(archive?.directory.id)
-    expect(reload.root?.handle).toBe(root)
+    const archive = await reload.batch(false)
+    expect(archive?.directory.handle).toBe(root)
+    expect(archive?.template).toBe("artists/${user_dir}")
+    expect(picker).toHaveBeenCalledTimes(1)
   })
 
-  it("requires explicit recovery after cancellation or permission loss", async () => {
+  it("keeps the saved configuration after picker cancellation and blocks unauthorized writes", async () => {
     const destination = new BatchDestination(history)
-    await destination.initialize()
-    picker.mockRejectedValueOnce(new DOMException("cancel", "AbortError"))
-    await destination.select(false)
-    await expect(destination.batch(false)).rejects.toThrow("已取消")
     picker.mockResolvedValueOnce(root)
-    await destination.select(false)
+    const chosen = (await destination.chooseRoot())!
+    const config = { root: chosen, enabled: true, template: "" }
+    await destination.save(config)
+    picker.mockRejectedValueOnce(new DOMException("cancel", "AbortError"))
+    await expect(destination.chooseRoot(chosen)).resolves.toBeUndefined()
+    expect(await destination.read()).toEqual(config)
     queryPermission.mockResolvedValue("denied")
     await expect(destination.batch(false)).rejects.toThrow(DIRECTORY_PERMISSION_ERROR)
-    const reload = new BatchDestination(history)
-    await expect(reload.batch(false)).rejects.toThrow(DIRECTORY_PERMISSION_ERROR)
-    await reload.authorize(root)
-    await expect(reload.batch(false)).rejects.toThrow(DIRECTORY_PERMISSION_ERROR)
-    reload.useDefault()
-    await expect(reload.batch(false)).resolves.toBeUndefined()
+    await expect(destination.authorize(chosen)).resolves.toBe(false)
+    await destination.save({ ...config, enabled: false })
+    await expect(destination.batch(false)).resolves.toBeUndefined()
   })
 
-  it("refuses a picker result outside the remembered root", async () => {
-    const destination = new BatchDestination(history)
-    await destination.initialize()
-    picker.mockResolvedValueOnce(root).mockResolvedValueOnce({ name: "outside" })
-    await destination.select(false)
-    await destination.select(true)
-    await expect(destination.batch(false)).rejects.toThrow("请选择已记住根目录下的子目录")
+  it("rejects absolute paths, traversal and unsupported variables", () => {
+    for (const input of ["D:/elsewhere", "/elsewhere", "ok/../outside", "x//y", "${unknown}", "${nickname.toString()}"]) {
+      expect(() => archivePath(input)).toThrow()
+    }
+    expect(() => archivePath("${uid}", {})).toThrow("uid")
+    expect(archivePath("固定目录\\${nickname}", { authorInfo: { nickname: "name/other" } })).toEqual(["固定目录", "name_other"])
   })
 
   it("saves a mixed album to a single directory and fetches only the missing item on retry", async () => {
@@ -247,22 +239,18 @@ describe("batch archive", () => {
     expect(() => parseArchiveJSON(json([{ ...records[0], workId: 1 }]))).toThrow("无效记录")
   })
 
-  it("keeps mixed media together under the actual author and reuses that folder after a nickname change", async () => {
-    const batch = new ArchiveBatch({ id: directoryId, label: "creator", handle: root }, false, history, true)
-    const authorA = archiveAuthorDirectory({ authorInfo: { uid: "10", nickname: "same/name" } })!
-    const authorB = archiveAuthorDirectory({ authorInfo: { uid: "20", nickname: "same/name" } })!
-    const [sameAuthorImage, sameAuthorVideo, otherAuthor] = await Promise.all([batch.forAuthor(authorA), batch.forAuthor(authorA), batch.forAuthor(authorB)])
-    expect(sameAuthorImage).toBe(sameAuthorVideo)
-    expect(otherAuthor.directory.id).not.toBe(sameAuthorImage.directory.id)
-    await sameAuthorImage.save(image, new Blob(["image"]), "sample.png")
-    await sameAuthorVideo.save(video, new Blob(["video"]), "sample.mp4")
-    await otherAuthor.save({ ...image, workId: "2" }, new Blob(["other"]), "sample.png")
-    const refreshed = new ArchiveBatch(batch.directory, false, history, true)
-    const renamed = await refreshed.forAuthor(archiveAuthorDirectory({ authorInfo: { uid: "10", nickname: "new name" } })!)
-    expect(renamed.directory.id).toBe(sameAuthorImage.directory.id)
-    expect(await renamed.hasFile(image)).toBe(true)
-    expect(await readdir(join(folder, "10_same_name"))).toEqual(["sample.mp4", "sample.png"])
-    expect(await readFile(join(folder, "20_same_name", "sample.png"), "utf8")).toBe("other")
-    expect(archiveAuthorDirectory({ authorInfo: { uid: 0, nickname: "no stable identity" } })).toBeUndefined()
+  it("expands template folders by work, keeping both types in the same child folder", async () => {
+    const batch = new ArchiveBatch({ id: directoryId, label: "creator", handle: root }, false, history, "by-author/${uid}/${aweme_id}")
+    const authorA = { awemeId: "1", authorInfo: { uid: "10", nickname: "name" } }
+    const authorB = { awemeId: "2", authorInfo: { uid: "20", nickname: "name" } }
+    const [first, same, other] = await Promise.all([batch.forMedia(authorA), batch.forMedia(authorA), batch.forMedia(authorB)])
+    expect(first).toBe(same)
+    await first.save(image, new Blob(["image"]), "sample.png")
+    await same.save(video, new Blob(["video"]), "sample.mp4")
+    await other.save({ ...image, workId: "2" }, new Blob(["other"]), "sample.png")
+    const refreshed = new ArchiveBatch(batch.directory, false, history, batch.template)
+    expect(await (await refreshed.forMedia(authorA)).hasFile(image)).toBe(true)
+    expect((await readdir(join(folder, "by-author", "10", "1"))).sort()).toEqual(["sample.mp4", "sample.png"])
+    expect(await readFile(join(folder, "by-author", "20", "2", "sample.png"), "utf8")).toBe("other")
   })
 })

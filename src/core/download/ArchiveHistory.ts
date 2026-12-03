@@ -135,11 +135,10 @@ export class ArchiveHistory {
     await archiveCommit(tx)
   }
 
-  async saveDirectory(directory: ArchiveDirectory, rememberRoot: boolean): Promise<void> {
+  async saveDirectory(directory: ArchiveDirectory): Promise<void> {
     const db = await this.database()
-    const tx = db.transaction([DIRECTORIES, SETTINGS], "readwrite")
+    const tx = db.transaction(DIRECTORIES, "readwrite")
     tx.objectStore(DIRECTORIES).put(directory)
-    if (rememberRoot) tx.objectStore(SETTINGS).put(directory.id, "root")
     await archiveCommit(tx)
   }
 

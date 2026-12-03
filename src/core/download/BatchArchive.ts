@@ -1,5 +1,7 @@
 import { normalizeFilename } from "../../utils/string"
+import { Emitter } from "../Emitter"
 import { archiveHistory, type ArchiveDirectory, type ArchiveHistory, type ArchiveMedia } from "./ArchiveHistory"
+import { archivePath } from "./ArchivePathTemplate"
 
 export type ArchiveSink = (blob: Blob, filename: string) => Promise<void>
 
@@ -8,8 +10,7 @@ interface WritablePermission {
   requestPermission(options: { mode: "readwrite" }): Promise<PermissionState>
 }
 
-const DIRECTORY_KEY = "__dy-dl-batch-directory__"
-const AUTHOR_DIRECTORY_KEY = "__dy-dl-batch-author-directory__"
+const DESTINATION_KEY = "default-destination"
 const LOCK = "dy-dl-local-archive"
 const READ_WRITE = { mode: "readwrite" } as const
 
@@ -100,7 +101,7 @@ export async function writeArchiveFile(handle: FileSystemFileHandle, contents: B
   }
 }
 
-async function registerDirectory(handle: FileSystemDirectoryHandle, label: string, history: ArchiveHistory, rememberRoot = false): Promise<ArchiveDirectory> {
+async function registerDirectory(handle: FileSystemDirectoryHandle, label: string, history: ArchiveHistory): Promise<ArchiveDirectory> {
   const entries = await history.directories()
   let id: string = crypto.randomUUID()
   for (const entry of entries) {
@@ -109,40 +110,40 @@ async function registerDirectory(handle: FileSystemDirectoryHandle, label: strin
     break
   }
   const directory = { handle, label, id }
-  await history.saveDirectory(directory, rememberRoot)
+  await history.saveDirectory(directory)
   return directory
 }
 
 export class ArchiveBatch {
   private savedThisBatch = new Set<string>()
-  private authorBatches = new Map<string, Promise<ArchiveBatch>>()
+  private folderBatches = new Map<string, Promise<ArchiveBatch>>()
 
   constructor(
     readonly directory: ArchiveDirectory,
     readonly force: boolean,
     private readonly history: ArchiveHistory = archiveHistory,
-    readonly splitByAuthor = false,
+    readonly template = "",
   ) {}
 
-  forAuthor(author: { id: string; name: string }): Promise<ArchiveBatch> {
-    const previous = this.authorBatches.get(author.id)
+  async forMedia(media: Parameters<typeof archivePath>[1]): Promise<ArchiveBatch> {
+    const path = archivePath(this.template, media)
+    if (path.length === 0) return this
+    const key = path.join("/")
+    const previous = this.folderBatches.get(key)
     if (previous) return previous
     const batch = navigator.locks
       .request(LOCK, async () => {
         await ensureWritable(this.directory.handle)
-        const key = `author-directory:${this.directory.id}:${author.id}`
-        const remembered = await this.history.setting<string>(key)
-        const name = remembered || author.name
-        const handle = await this.directory.handle.getDirectoryHandle(name, { create: true })
-        const directory = await registerDirectory(handle, `${this.directory.label} / ${name}`, this.history)
-        if (!remembered) await this.history.saveSetting(key, name)
+        let handle = this.directory.handle
+        for (const name of path) handle = await handle.getDirectoryHandle(name, { create: true })
+        const directory = await registerDirectory(handle, [this.directory.label, ...path].join(" / "), this.history)
         return new ArchiveBatch(directory, this.force, this.history)
       })
       .catch((error) => {
-        this.authorBatches.delete(author.id)
+        this.folderBatches.delete(key)
         throw error
       })
-    this.authorBatches.set(author.id, batch)
+    this.folderBatches.set(key, batch)
     return batch
   }
 
@@ -197,138 +198,72 @@ export class ArchiveBatch {
   }
 }
 
-export class BatchDestination {
+export interface ArchiveDestinationSettings {
+  enabled: boolean
+  template: string
   root?: ArchiveDirectory
-  selected?: ArchiveDirectory
-  busy = false
-  message = ""
+}
+
+export class BatchDestination extends Emitter<{ changed: [] }> {
   forceNextBatch = false
-  splitByAuthor = false
-  private blocked = false
-  private readonly ready: Promise<void>
+  message = ""
 
   constructor(private readonly history = archiveHistory) {
-    this.ready = this.restore()
+    super()
   }
 
   get supported(): boolean {
     return Boolean(directoryPicker() && navigator.locks)
   }
 
-  get needsConfirmation(): boolean {
-    return this.blocked
+  async read(): Promise<ArchiveDestinationSettings> {
+    const saved = await this.history.setting<{ enabled: boolean; template: string; rootId?: string }>(DESTINATION_KEY)
+    const rootId = saved?.rootId || (await this.history.setting<string>("root"))
+    const root = rootId ? await this.history.directory(rootId) : undefined
+    return { enabled: saved?.enabled ?? false, template: saved?.template ?? "", root }
   }
 
-  private async restore() {
-    let id: string | null | undefined
-    try {
-      id = sessionStorage.getItem(DIRECTORY_KEY)
-      this.splitByAuthor = sessionStorage.getItem(AUTHOR_DIRECTORY_KEY) === "1"
-      if (id) {
-        this.selected = await this.history.directory(id)
-        if (!this.selected) {
-          this.blocked = true
-          this.message = "无法恢复上次的保存目录，请重新选择。"
-        } else if ((await writablePermission(this.selected.handle).queryPermission(READ_WRITE)) !== "granted") {
-          this.blocked = true
-          this.message = DIRECTORY_PERMISSION_ERROR
-        }
-      }
-      const rootId = await this.history.setting<string>("root")
-      if (rootId) this.root = await this.history.directory(rootId)
-    } catch {
-      this.blocked = id !== null
-      this.message = "无法读取保存目录设置。"
-    }
-  }
-
-  async initialize(): Promise<void> {
-    await this.ready
-  }
-
-  private activate(directory: ArchiveDirectory) {
-    sessionStorage.setItem(DIRECTORY_KEY, directory.id)
-    this.selected = directory
-    this.blocked = false
-    this.message = ""
-  }
-
-  async select(useSubdirectory: boolean) {
+  async chooseRoot(previous?: ArchiveDirectory): Promise<ArchiveDirectory | undefined> {
     const picker = directoryPicker()
-    const root = useSubdirectory ? this.root : undefined
-    if (!picker || !this.supported || this.busy || (useSubdirectory && !root)) return
-    this.busy = true
-    this.blocked = true
-    this.message = "等待选择保存目录…"
+    if (!picker || !this.supported) throw new Error("当前浏览器不支持选择本地保存根目录。")
     try {
-      // Invoke from the click handler, before any awaited storage or permission calls.
-      const handle = await picker({ mode: "readwrite", startIn: root?.handle })
-      const relative = root ? await root.handle.resolve(handle) : []
-      if (!relative || (root && relative.length === 0)) {
-        this.message = "请选择已记住根目录下的子目录。"
-        return
-      }
+      const handle = await picker({ mode: "readwrite", startIn: previous?.handle })
       await ensureWritable(handle)
-      const label = root ? [root.handle.name, ...relative].join(" / ") : handle.name
-      const directory = await navigator.locks.request(LOCK, () => registerDirectory(handle, label, this.history, !root))
-      if (!root) this.root = directory
-      this.activate(directory)
+      return await navigator.locks.request(LOCK, () => registerDirectory(handle, handle.name, this.history))
     } catch (error) {
-      this.message = errorName(error) === "AbortError" ? "已取消选择。请重新选择目录，或明确切换到原下载方式。" : archiveWriteError(error)
-    } finally {
-      this.busy = false
+      if (errorName(error) === "AbortError") return
+      throw error
     }
   }
 
-  async authorize(directory: ArchiveDirectory) {
-    if (this.busy) return
-    this.busy = true
-    this.blocked = true
-    this.message = "等待目录授权…"
-    try {
-      if ((await writablePermission(directory.handle).requestPermission(READ_WRITE)) !== "granted") {
-        this.message = DIRECTORY_PERMISSION_ERROR
-        return
-      }
-      this.activate(directory)
-    } catch {
-      this.message = DIRECTORY_PERMISSION_ERROR
-    } finally {
-      this.busy = false
-    }
-  }
-
-  useDefault() {
-    if (this.busy) return
+  async authorize(root: ArchiveDirectory) {
+    if ((await writablePermission(root.handle).requestPermission(READ_WRITE)) !== "granted") return false
     this.message = ""
-    try {
-      sessionStorage.removeItem(DIRECTORY_KEY)
-    } catch {
-      this.message = "本页已切换到原下载方式。浏览器无法记住这次选择。"
-    }
-    this.selected = undefined
-    this.blocked = false
-    this.forceNextBatch = false
+    this.emit("changed")
+    return true
   }
 
-  setSplitByAuthor(enabled: boolean) {
-    this.splitByAuthor = enabled
-    try {
-      sessionStorage.setItem(AUTHOR_DIRECTORY_KEY, enabled ? "1" : "0")
-    } catch {}
+  async save({ enabled, template, root }: ArchiveDestinationSettings) {
+    if (enabled && !root) throw new Error("请先选择并授权保存根目录。")
+    archivePath(template)
+    await this.history.saveSetting(DESTINATION_KEY, { enabled, template: template.trim(), rootId: root?.id })
+    this.message = ""
+    this.emit("changed")
   }
 
   async batch(force: boolean): Promise<ArchiveBatch | undefined> {
-    await this.ready
-    if (this.busy || this.blocked) throw new Error(this.message)
-    if (!this.selected) return undefined
-    if (!this.supported) throw new Error("当前浏览器无法使用文件夹选择器，请重新选择下载方式。")
-    const problem = await ensureWritable(this.selected.handle).then(() => "", archiveWriteError)
-    if (problem) {
-      this.blocked = true
-      this.message = problem
+    const { enabled, template, root } = await this.read()
+    if (!enabled) return
+    const problem = !this.supported ? "当前浏览器不支持本地保存目录。" : !root ? "无法找到已配置的根目录。" : await ensureWritable(root.handle).then(() => "", archiveWriteError)
+    if (problem || !root) {
+      this.message = problem + " 请在设置的「本地保存目录」中处理。"
+      this.emit("changed")
       throw new Error(this.message)
     }
-    return new ArchiveBatch(this.selected, force, this.history, this.splitByAuthor)
+    this.message = ""
+    this.emit("changed")
+    return new ArchiveBatch(root, force, this.history, template)
   }
 }
+
+export const batchDestination = new BatchDestination()

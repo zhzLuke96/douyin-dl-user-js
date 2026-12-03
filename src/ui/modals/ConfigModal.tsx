@@ -7,6 +7,8 @@ import { DownloadHistory } from "../../core/download/DownloadHistory"
 import { archiveHistory } from "../../core/download/ArchiveHistory"
 import { archiveBackupName, canChooseArchiveBackup, chooseArchiveBackup, disableArchiveBackup } from "../../core/download/ArchiveBackup"
 import { Downloader } from "../../core/download/Downloader"
+import { archiveWriteError, batchDestination, type ArchiveDestinationSettings } from "../../core/download/BatchArchive"
+import { ARCHIVE_PATH_FIELDS, ArchivePathError, archivePath } from "../../core/download/ArchivePathTemplate"
 import { runInContext, formatDate } from "../../utils/format"
 import { normalizeBasename, normalizePathSegment } from "../../utils/string"
 import { Config } from "../../core/Config"
@@ -32,7 +34,7 @@ const c = {
     background: theme.colors.bgNav,
     flexShrink: 0,
   }),
-  nav: cssFn({ display: "flex", flexShrink: 0 }),
+  nav: cssFn({ display: "flex", flexWrap: "wrap", minWidth: 0 }),
   actions: cssFn({ display: "flex", alignItems: "center", gap: theme.spacing.sm, padding: theme.spacing.sm + " " + theme.spacing.md }),
   navBtnBase: cssFn({
     padding: theme.spacing.md + " " + theme.spacing.xl,
@@ -576,6 +578,118 @@ const DownloaderConfigTab = ({ cfg, onChange }: { cfg: any; onChange: () => void
 }
 
 // ========== HistoryTab ==========
+const ArchiveDestinationTab = () => {
+  const [draft, setDraft] = useState<ArchiveDestinationSettings>()
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState("")
+  useEffect(() => {
+    let mounted = true
+    void batchDestination.read().then(
+      (saved) => {
+        if (mounted) setDraft(saved)
+      },
+      () => {
+        if (mounted) setMessage("无法读取本地保存设置。")
+      },
+    )
+    return () => {
+      mounted = false
+    }
+  }, [])
+  if (!draft) return <p role="status">{message || "正在读取…"}</p>
+  let preview = ""
+  let invalid = ""
+  try {
+    preview = [draft.root?.label || "根目录", ...archivePath(draft.template)].join(" / ")
+  } catch (error) {
+    invalid = error instanceof ArchivePathError ? error.message : "无法预览子目录。"
+  }
+  const run = async (action: () => Promise<string>) => {
+    setBusy(true)
+    try {
+      setMessage(await action())
+    } catch (error) {
+      setMessage(error instanceof ArchivePathError ? error.message : archiveWriteError(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div>
+      <fieldset className={c.fieldset}>
+        <legend className={c.legend}>作者主页批量下载</legend>
+        <label>
+          <input type="checkbox" checked={draft.enabled} disabled={busy} onChange={(event) => setDraft({ ...draft, enabled: event.currentTarget.checked })} />
+          启用本地保存目录
+        </label>
+        <div className={c.row}>
+          <span className={c.label}>保存根目录</span>
+          <div className={c.value}>
+            <span>{draft.root?.label || "尚未授权"}</span>{" "}
+            <button
+              type="button"
+              className={c.btn}
+              disabled={busy || !batchDestination.supported}
+              onClick={() =>
+                void run(async () => {
+                  const root = await batchDestination.chooseRoot(draft.root)
+                  if (!root) return "已取消选择，已保存的配置没有变化。"
+                  setDraft({ ...draft, root, enabled: true })
+                  return "已授权根目录，点击「保存目录设置」启用。"
+                })
+              }
+            >
+              {draft.root ? "更换根目录" : "选择根目录"}
+            </button>
+            {draft.root && batchDestination.supported && (
+              <button
+                type="button"
+                className={c.btn}
+                disabled={busy}
+                onClick={() => void run(async () => ((await batchDestination.authorize(draft.root!)) ? "根目录已重新授权。" : "浏览器未授予根目录的写入权限。"))}
+              >
+                重新授权
+              </button>
+            )}
+          </div>
+        </div>
+        <label className={c.row}>
+          <span className={c.label}>子目录模板</span>
+          <input
+            className={c.input}
+            value={draft.template}
+            placeholder={"作者/${user_dir}"}
+            disabled={busy}
+            onInput={(event) => setDraft({ ...draft, template: event.currentTarget.value })}
+          />
+        </label>
+        <div className={c.hintText}>
+          用 / 分隔层级，例如 <code>{"作者/${user_dir}/${create_date_YYYYMMDD}"}</code>。留空时直接写入根目录。
+        </div>
+        <div className={c.hintText}>
+          {ARCHIVE_PATH_FIELDS.map((field) => (
+            <code key={field}>{"${" + field + "}"} </code>
+          ))}
+        </div>
+        <div className={c.row}>示例去向 {invalid || preview}</div>
+      </fieldset>
+      <button
+        className={c.btnSave}
+        disabled={busy || Boolean(invalid) || (draft.enabled && !draft.root)}
+        onClick={() =>
+          void run(async () => {
+            await batchDestination.save(draft)
+            return "目录设置已保存，后续批次自动使用。"
+          })
+        }
+      >
+        保存目录设置
+      </button>
+      {message && <p role="status">{message}</p>}
+    </div>
+  )
+}
+
 const ArchiveHistoryControls = () => {
   const [count, setCount] = useState<number>()
   const [backupName, setBackupName] = useState<string>()
@@ -747,6 +861,7 @@ const HistoryTab = () => {
 const tabs = [
   { id: "settings", title: "基本设置", Comp: SettingsTab },
   { id: "downloader", title: "下载器配置", Comp: DownloaderConfigTab },
+  { id: "archive", title: "本地保存目录", Comp: ArchiveDestinationTab },
   { id: "history", title: "下载历史", Comp: HistoryTab },
 ]
 

@@ -1,9 +1,9 @@
 import { Emitter } from "../../core/Emitter"
-import { archiveWriteError, BatchDestination, type ArchiveBatch } from "../../core/download/BatchArchive"
+import { archiveWriteError, batchDestination, type ArchiveBatch } from "../../core/download/BatchArchive"
+import { ArchivePathError } from "../../core/download/ArchivePathTemplate"
 import { backupArchiveAfterBatch } from "../../core/download/ArchiveBackup"
 import { ProfileDownloadState, type ProfileState } from "../../core/download/ProfileDownloadState"
 import { throttle } from "../../utils/performance"
-import { archiveAuthorDirectory } from "../../utils/authorDirectory"
 import type { MediaHandler } from "../MediaHandler"
 import type { ProfileDataService } from "./ProfileDataService"
 import { invalidPublicationRange, matchesPublicationRange, type PublicationRange } from "./PublicationRange"
@@ -50,7 +50,7 @@ interface FailedItem {
 }
 
 export class ProfileDownloadManager extends Emitter<Events> {
-  readonly destination = new BatchDestination()
+  readonly destination = batchDestination
   private pausedArchive?: ArchiveBatch
   mediaHandler: MediaHandler
   dataService: ProfileDataService
@@ -449,7 +449,7 @@ export class ProfileDownloadManager extends Emitter<Events> {
     this.emit("stateChanged", this)
     try {
       const destination = await this.destination.batch(this.destination.forceNextBatch)
-      const sameDestination = destination && destination.directory.id === this.pausedArchive?.directory.id && destination.splitByAuthor === this.pausedArchive.splitByAuthor
+      const sameDestination = destination && destination.directory.id === this.pausedArchive?.directory.id && destination.template === this.pausedArchive.template
       const archive = resuming && sameDestination ? this.pausedArchive : destination
       this.pausedArchive = archive
       this.destination.forceNextBatch = false
@@ -566,13 +566,12 @@ export class ProfileDownloadManager extends Emitter<Events> {
   }
 
   private async _downloadMedia(media: any, downloadType: DownloadType, archive?: ArchiveBatch) {
-    if (archive?.splitByAuthor) {
-      const author = archiveAuthorDirectory(media)
-      if (!author) return { ok: false, reason: "download_failed", message: "作品缺少有效作者 ID，无法确定作者子目录。" }
+    if (archive) {
       try {
-        archive = await archive.forAuthor(author)
+        archive = await archive.forMedia(media)
       } catch (error) {
-        return { ok: false, reason: "download_failed", message: "无法打开或建立作者子目录。" + archiveWriteError(error) }
+        const message = error instanceof ArchivePathError ? error.message : "无法打开或建立保存子目录。" + archiveWriteError(error)
+        return { ok: false, reason: "download_failed", message }
       }
     }
     return downloadType === "cover"

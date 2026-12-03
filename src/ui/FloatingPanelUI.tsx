@@ -231,7 +231,7 @@ export const FloatingPanelApp = ({
               <div className={s.progressFill} style={{ width: progressPercent + "%" }} />
             </div>
           </div>
-          <BatchDestinationControls manager={downloadManager} buttonClass={s.btn} />
+          <BatchDestinationControls manager={downloadManager} />
           <div className={s.btnGroup}>
             <select className={s.select} value={concurrency} disabled={snap.jobRunning} onChange={(e) => setConcurrency(Number((e.target as HTMLSelectElement).value))}>
               {[1, 2, 3, 4, 5].map((n) => (
