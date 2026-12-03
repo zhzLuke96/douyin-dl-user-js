@@ -4,6 +4,7 @@ import { Config } from "../core/Config"
 import { theme } from "../utils/theme"
 import { ProfileJobModalApp } from "./modals/ProfileJobModal"
 import { BatchDestinationControls } from "./BatchDestinationControls"
+import { invalidPublicationRange } from "../handlers/profile/PublicationRange"
 // 创建 CSS-in-JS 实例
 const css = createCSS()
 const s = {
@@ -178,6 +179,9 @@ export const FloatingPanelApp = ({
   const progressCount = Object.values(snap.itemStatuses || {}).filter((status) => status === "success").length
   const progressTotal = Math.max(snap.counts.selected, 1)
   const progressPercent = Math.min(100, Math.round((progressCount / progressTotal) * 100))
+  const { from, to } = snap.publicationRange
+  const hasDateRange = Boolean(from || to)
+  const invalidDates = invalidPublicationRange(snap.publicationRange)
   const startJob = async (downloadType: DownloadType = "content") => {
     try {
       await downloadManager.startJob(downloadType, concurrency)
@@ -211,6 +215,11 @@ export const FloatingPanelApp = ({
             <span>封面 {snap.counts.coverDownloaded}</span>
             <span>失败 {snap.counts.failed + snap.counts.coverFailed}</span>
           </div>
+          {hasDateRange && (
+            <div className={s.stats} role="status">
+              {invalidDates ? "开始日期不能晚于结束日期" : `发布日期 ${from || "不限"} 至 ${to || "不限"}`}
+            </div>
+          )}
           <div className={s.progressSection}>
             <div className={s.progressHeader}>
               <span>{progressType === "cover" ? "封面进度" : "内容进度"}</span>
@@ -231,21 +240,21 @@ export const FloatingPanelApp = ({
                 </option>
               ))}
             </select>
-            <button className={s.btn} onClick={() => downloadManager.markSelectAll(!downloadManager.isSelectAll())}>
-              {downloadManager.isSelectAll() ? "取消全选" : "全选"}
+            <button className={s.btn} disabled={invalidDates || snap.jobRunning} onClick={() => downloadManager.markSelectAll(!downloadManager.isSelectAll())}>
+              {downloadManager.isSelectAll() ? "取消全选" : hasDateRange ? "选择日期范围内作品" : "全选"}
             </button>
             <button className={s.btn} onClick={() => onOpenSettings?.()}>
               设置
             </button>
             <button className={s.btn} onClick={() => setShowJob(true)}>
-              查看详情
+              详情 / 日期筛选
             </button>
             {!snap.jobRunning ? (
               <>
-                <button className={s.btnPrimary} onClick={() => startJob("content")} disabled={snap.counts.selected === 0}>
+                <button className={s.btnPrimary} onClick={() => startJob("content")} disabled={snap.counts.selected === 0 || invalidDates}>
                   开始下载
                 </button>
-                <button className={s.btn} onClick={() => startJob("cover")} disabled={snap.counts.selected === 0}>
+                <button className={s.btn} onClick={() => startJob("cover")} disabled={snap.counts.selected === 0 || invalidDates}>
                   下载封面
                 </button>
               </>

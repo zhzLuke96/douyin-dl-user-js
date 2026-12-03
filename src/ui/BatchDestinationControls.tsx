@@ -51,6 +51,7 @@ export function BatchDestinationControls({ manager, buttonClass }: { manager: Pr
         ) : (
           <>
             本批保存到 <strong>{ready ? selected?.label || fallback : "正在读取目录设置…"}</strong>
+            {ready && selected && destination.splitByAuthor && " / 作者ID_昵称"}
           </>
         )}
       </div>
@@ -90,18 +91,32 @@ export function BatchDestinationControls({ manager, buttonClass }: { manager: Pr
       {root && <span>已记住的根目录 {root.label}</span>}
       {destination.message && <span role="status">{destination.message}</span>}
       {selected && (
-        <label>
-          <input
-            type="checkbox"
-            checked={destination.forceNextBatch}
-            disabled={disabled}
-            onChange={(event) => {
-              destination.forceNextBatch = event.currentTarget.checked
-              manager.emit("stateChanged", manager)
-            }}
-          />
-          本批重下并另存副本
-        </label>
+        <>
+          <label>
+            <input
+              type="checkbox"
+              checked={destination.splitByAuthor}
+              disabled={disabled}
+              onChange={(event) => {
+                destination.setSplitByAuthor(event.currentTarget.checked)
+                manager.emit("stateChanged", manager)
+              }}
+            />
+            按作品作者建立子目录
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={destination.forceNextBatch}
+              disabled={disabled}
+              onChange={(event) => {
+                destination.forceNextBatch = event.currentTarget.checked
+                manager.emit("stateChanged", manager)
+              }}
+            />
+            本批重下并另存副本
+          </label>
+        </>
       )}
     </div>
   )

@@ -1,5 +1,6 @@
 import { runInContext } from "../../utils/format"
-import { normalizeBasename, normalizeFilename, normalizePathSegment } from "../../utils/string"
+import { normalizeBasename, normalizeFilename } from "../../utils/string"
+import { formatAuthorDirectory } from "../../utils/authorDirectory"
 
 interface LauncherConfig {
   idmList: Array<{ id: string; default?: boolean; [key: string]: any }>
@@ -72,7 +73,7 @@ export class DownloaderLauncher {
     const authorInfo = media?.authorInfo || {}
     const userId = authorInfo.uid || media?.authorUserId || authorInfo.secUid || "unknown"
     const nickname = authorInfo.nickname || "unknown"
-    const safeUserDir = normalizePathSegment(`${userId}_${nickname}`)
+    const safeUserDir = formatAuthorDirectory(userId, nickname)
     const filename_base = normalizeBasename(filename.replace(/\.[^/.]+$/, ""))
     const mediaType = options.mediaType || (isVideo ? "video" : isImage ? "image" : "other")
     const defaultDir = mediaType === "video" ? `./douyin/${safeUserDir}/videos` : mediaType === "image" ? `./douyin/${safeUserDir}/images` : `./douyin/${safeUserDir}/others`

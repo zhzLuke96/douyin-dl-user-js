@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -7,6 +7,7 @@ import { ArchiveBatch, BatchDestination, DIRECTORY_PERMISSION_ERROR } from "../.
 import { Downloader } from "../../../src/core/download/Downloader"
 import { Config } from "../../../src/core/Config"
 import { MediaHandler } from "../../../src/handlers/MediaHandler"
+import { archiveAuthorDirectory } from "../../../src/utils/authorDirectory"
 
 const directoryId = "00000000-0000-4000-a000-000000000001"
 const image = { workId: "1", kind: "image", index: 1 } as const
@@ -29,40 +30,58 @@ describe("batch archive", () => {
     records = []
     failClose = false
     queryPermission = vi.fn().mockResolvedValue("granted")
-    const getFileHandle = async (name: string, { create = false } = {}) => {
-      const path = join(folder, name)
-      if (!create && !(await readdir(folder)).includes(name)) throw new DOMException("missing", "NotFoundError")
-      if (create) await writeFile(path, "", { flag: "a" })
-      return {
-        getFile: async () => new Blob([await readFile(path)]),
-        createWritable: async () => {
-          let blob: Blob
-          return {
-            write: async (value: Blob) => {
-              blob = value
-            },
-            close: async () => {
-              if (failClose) throw new DOMException("test close", "QuotaExceededError")
-              await writeFile(path, Buffer.from(await blob.arrayBuffer()))
-            },
-            abort: async () => {},
-          }
-        },
+    const getFileHandle =
+      (base: string) =>
+      async (name: string, { create = false } = {}) => {
+        const path = join(base, name)
+        if (!create && !(await readdir(base)).includes(name)) throw new DOMException("missing", "NotFoundError")
+        if (create) await writeFile(path, "", { flag: "a" })
+        return {
+          getFile: async () => new Blob([await readFile(path)]),
+          createWritable: async () => {
+            let blob: Blob
+            return {
+              write: async (value: Blob) => {
+                blob = value
+              },
+              close: async () => {
+                if (failClose) throw new DOMException("test close", "QuotaExceededError")
+                await writeFile(path, Buffer.from(await blob.arrayBuffer()))
+              },
+              abort: async () => {},
+            }
+          },
+        }
       }
-    }
     subdirectory = {
       name: "theme",
       queryPermission,
       requestPermission: queryPermission,
       isSameEntry: async (handle: FileSystemHandle) => handle === subdirectory,
-      getFileHandle,
+      getFileHandle: getFileHandle(folder),
       removeEntry: async (name: string) => rm(join(folder, name)),
     } as unknown as FileSystemDirectoryHandle
+    const children = new Map<string, FileSystemDirectoryHandle>()
     root = {
       ...subdirectory,
       name: "creator",
       isSameEntry: async (handle: FileSystemHandle) => handle === root,
       resolve: async (handle: FileSystemHandle) => (handle === subdirectory ? ["theme"] : null),
+      getDirectoryHandle: async (name: string) => {
+        const prior = children.get(name)
+        if (prior) return prior
+        const path = join(folder, name)
+        await mkdir(path)
+        const child = {
+          ...subdirectory,
+          name,
+          isSameEntry: async (handle: FileSystemHandle) => handle === child,
+          getFileHandle: getFileHandle(path),
+          removeEntry: async (name: string) => rm(join(path, name)),
+        } as unknown as FileSystemDirectoryHandle
+        children.set(name, child)
+        return child
+      },
     } as unknown as FileSystemDirectoryHandle
     const directories = new Map()
     const settings = new Map()
@@ -74,6 +93,9 @@ describe("batch archive", () => {
     })
     vi.spyOn(history, "directory").mockImplementation(async (id) => directories.get(id))
     vi.spyOn(history, "setting").mockImplementation(async (key) => settings.get(key))
+    vi.spyOn(history, "saveSetting").mockImplementation(async (key, value) => {
+      settings.set(key, value)
+    })
     vi.spyOn(history, "record").mockImplementation(async (file) => {
       records.push(file)
     })
@@ -223,5 +245,24 @@ describe("batch archive", () => {
     expect(parseArchiveJSON(json([{ ...records[0], extra: "ignored" }]))).toEqual(records)
     expect(() => parseArchiveJSON(json([{ ...records[0], filename: "../outside" }]))).toThrow("无效记录")
     expect(() => parseArchiveJSON(json([{ ...records[0], workId: 1 }]))).toThrow("无效记录")
+  })
+
+  it("keeps mixed media together under the actual author and reuses that folder after a nickname change", async () => {
+    const batch = new ArchiveBatch({ id: directoryId, label: "creator", handle: root }, false, history, true)
+    const authorA = archiveAuthorDirectory({ authorInfo: { uid: "10", nickname: "same/name" } })!
+    const authorB = archiveAuthorDirectory({ authorInfo: { uid: "20", nickname: "same/name" } })!
+    const [sameAuthorImage, sameAuthorVideo, otherAuthor] = await Promise.all([batch.forAuthor(authorA), batch.forAuthor(authorA), batch.forAuthor(authorB)])
+    expect(sameAuthorImage).toBe(sameAuthorVideo)
+    expect(otherAuthor.directory.id).not.toBe(sameAuthorImage.directory.id)
+    await sameAuthorImage.save(image, new Blob(["image"]), "sample.png")
+    await sameAuthorVideo.save(video, new Blob(["video"]), "sample.mp4")
+    await otherAuthor.save({ ...image, workId: "2" }, new Blob(["other"]), "sample.png")
+    const refreshed = new ArchiveBatch(batch.directory, false, history, true)
+    const renamed = await refreshed.forAuthor(archiveAuthorDirectory({ authorInfo: { uid: "10", nickname: "new name" } })!)
+    expect(renamed.directory.id).toBe(sameAuthorImage.directory.id)
+    expect(await renamed.hasFile(image)).toBe(true)
+    expect(await readdir(join(folder, "10_same_name"))).toEqual(["sample.mp4", "sample.png"])
+    expect(await readFile(join(folder, "20_same_name", "sample.png"), "utf8")).toBe("other")
+    expect(archiveAuthorDirectory({ authorInfo: { uid: 0, nickname: "no stable identity" } })).toBeUndefined()
   })
 })

@@ -9,6 +9,7 @@ interface WritablePermission {
 }
 
 const DIRECTORY_KEY = "__dy-dl-batch-directory__"
+const AUTHOR_DIRECTORY_KEY = "__dy-dl-batch-author-directory__"
 const LOCK = "dy-dl-local-archive"
 const READ_WRITE = { mode: "readwrite" } as const
 
@@ -99,14 +100,51 @@ export async function writeArchiveFile(handle: FileSystemFileHandle, contents: B
   }
 }
 
+async function registerDirectory(handle: FileSystemDirectoryHandle, label: string, history: ArchiveHistory, rememberRoot = false): Promise<ArchiveDirectory> {
+  const entries = await history.directories()
+  let id: string = crypto.randomUUID()
+  for (const entry of entries) {
+    if (!(await handle.isSameEntry(entry.handle))) continue
+    id = entry.id
+    break
+  }
+  const directory = { handle, label, id }
+  await history.saveDirectory(directory, rememberRoot)
+  return directory
+}
+
 export class ArchiveBatch {
   private savedThisBatch = new Set<string>()
+  private authorBatches = new Map<string, Promise<ArchiveBatch>>()
 
   constructor(
     readonly directory: ArchiveDirectory,
     readonly force: boolean,
     private readonly history: ArchiveHistory = archiveHistory,
+    readonly splitByAuthor = false,
   ) {}
+
+  forAuthor(author: { id: string; name: string }): Promise<ArchiveBatch> {
+    const previous = this.authorBatches.get(author.id)
+    if (previous) return previous
+    const batch = navigator.locks
+      .request(LOCK, async () => {
+        await ensureWritable(this.directory.handle)
+        const key = `author-directory:${this.directory.id}:${author.id}`
+        const remembered = await this.history.setting<string>(key)
+        const name = remembered || author.name
+        const handle = await this.directory.handle.getDirectoryHandle(name, { create: true })
+        const directory = await registerDirectory(handle, `${this.directory.label} / ${name}`, this.history)
+        if (!remembered) await this.history.saveSetting(key, name)
+        return new ArchiveBatch(directory, this.force, this.history)
+      })
+      .catch((error) => {
+        this.authorBatches.delete(author.id)
+        throw error
+      })
+    this.authorBatches.set(author.id, batch)
+    return batch
+  }
 
   async hasFile(media: ArchiveMedia): Promise<boolean> {
     if (this.force && !this.savedThisBatch.has(this.mediaKey(media))) return false
@@ -165,6 +203,7 @@ export class BatchDestination {
   busy = false
   message = ""
   forceNextBatch = false
+  splitByAuthor = false
   private blocked = false
   private readonly ready: Promise<void>
 
@@ -184,6 +223,7 @@ export class BatchDestination {
     let id: string | null | undefined
     try {
       id = sessionStorage.getItem(DIRECTORY_KEY)
+      this.splitByAuthor = sessionStorage.getItem(AUTHOR_DIRECTORY_KEY) === "1"
       if (id) {
         this.selected = await this.history.directory(id)
         if (!this.selected) {
@@ -230,18 +270,7 @@ export class BatchDestination {
       }
       await ensureWritable(handle)
       const label = root ? [root.handle.name, ...relative].join(" / ") : handle.name
-      const directory = await navigator.locks.request(LOCK, async () => {
-        const entries = await this.history.directories()
-        let id: string = crypto.randomUUID()
-        for (const entry of entries) {
-          if (!(await handle.isSameEntry(entry.handle))) continue
-          id = entry.id
-          break
-        }
-        const next = { handle, label, id }
-        await this.history.saveDirectory(next, !root)
-        return next
-      })
+      const directory = await navigator.locks.request(LOCK, () => registerDirectory(handle, label, this.history, !root))
       if (!root) this.root = directory
       this.activate(directory)
     } catch (error) {
@@ -282,6 +311,13 @@ export class BatchDestination {
     this.forceNextBatch = false
   }
 
+  setSplitByAuthor(enabled: boolean) {
+    this.splitByAuthor = enabled
+    try {
+      sessionStorage.setItem(AUTHOR_DIRECTORY_KEY, enabled ? "1" : "0")
+    } catch {}
+  }
+
   async batch(force: boolean): Promise<ArchiveBatch | undefined> {
     await this.ready
     if (this.busy || this.blocked) throw new Error(this.message)
@@ -293,6 +329,6 @@ export class BatchDestination {
       this.message = problem
       throw new Error(this.message)
     }
-    return new ArchiveBatch(this.selected, force, this.history)
+    return new ArchiveBatch(this.selected, force, this.history, this.splitByAuthor)
   }
 }
