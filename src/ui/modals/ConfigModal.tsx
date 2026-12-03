@@ -578,6 +578,16 @@ const DownloaderConfigTab = ({ cfg, onChange }: { cfg: any; onChange: () => void
 }
 
 // ========== HistoryTab ==========
+const archiveFieldLabels: Record<(typeof ARCHIVE_PATH_FIELDS)[number], string> = {
+  user_dir: "作者 ID 和昵称，用下划线连接",
+  uid: "作者 ID",
+  nickname: "作者昵称",
+  aweme_id: "作品完整 ID",
+  short_id: "作品短 ID",
+  desc: "作品描述，空描述显示「无描述」",
+  create_date_YYYYMMDD: "作品发布日期，格式为年月日",
+}
+
 const ArchiveDestinationTab = () => {
   const [draft, setDraft] = useState<ArchiveDestinationSettings>()
   const [busy, setBusy] = useState(false)
@@ -664,14 +674,15 @@ const ArchiveDestinationTab = () => {
           />
         </label>
         <div className={c.hintText}>
-          用 / 分隔层级，例如 <code>{"作者/${user_dir}/${create_date_YYYYMMDD}"}</code>。留空时直接写入根目录。
+          用 / 或 \ 分隔层级。填「作者」会建立固定名称的目录，填 <code className={c.codeBlock}>{"${nickname}"}</code> 会按作品作者的昵称建立目录。留空时直接保存到根目录。
         </div>
         <div className={c.hintText}>
-          {ARCHIVE_PATH_FIELDS.map((field) => (
-            <code key={field}>{"${" + field + "}"} </code>
-          ))}
+          多层示例 <code className={c.codeBlock}>{"作者/${user_dir}/${create_date_YYYYMMDD}"}</code>
         </div>
-        <div className={c.row}>示例去向 {invalid || preview}</div>
+        <div className={c.row} aria-live="polite">
+          <span className={c.label}>示例去向</span>
+          <span className={c.value}>{invalid || <code className={c.codeBlock}>{preview}</code>}</span>
+        </div>
       </fieldset>
       <button
         className={c.btnSave}
@@ -686,6 +697,36 @@ const ArchiveDestinationTab = () => {
         保存目录设置
       </button>
       {message && <p role="status">{message}</p>}
+      <h3>可用变量</h3>
+      <table className={c.table}>
+        <thead>
+          <tr>
+            <th className={c.th} scope="col">
+              模板写法
+            </th>
+            <th className={c.th} scope="col">
+              含义
+            </th>
+            <th className={c.th} scope="col">
+              展开示例
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {ARCHIVE_PATH_FIELDS.map((field) => {
+            const expression = "${" + field + "}"
+            return (
+              <tr key={field}>
+                <td className={c.td}>
+                  <code className={c.codeBlock}>{expression}</code>
+                </td>
+                <td className={c.td}>{archiveFieldLabels[field]}</td>
+                <td className={c.td}>{archivePath(expression)[0]}</td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
     </div>
   )
 }
