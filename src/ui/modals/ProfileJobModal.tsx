@@ -5,6 +5,7 @@ import { theme } from "../../utils/theme"
 import type { DownloadType, JobLogEntry, ProfileDownloadManager } from "../../handlers/profile/ProfileDownloadManager"
 import { MediaHandler } from "../../handlers/MediaHandler"
 import { getBestCoverUrl } from "@/handlers/douyin/getBestCoverUrl"
+import { BatchDestinationControls } from "../BatchDestinationControls"
 
 const css = createCSS()
 const s = {
@@ -529,7 +530,10 @@ export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManag
   const isFilteredAllSelected = filteredList.length > 0 && filteredList.every((item) => item.selected)
 
   const handleSelectAll = (checked: boolean) => {
-    downloadManager.markSelectMany(filteredList.map((item) => item.awemeId), checked)
+    downloadManager.markSelectMany(
+      filteredList.map((item) => item.awemeId),
+      checked,
+    )
   }
 
   const handleSelectRow = (awemeId: string, checked: boolean) => {
@@ -601,6 +605,8 @@ export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManag
             失败详情 ({snap.counts.failed + snap.counts.coverFailed})
           </button>
         </div>
+
+        <BatchDestinationControls manager={downloadManager} buttonClass={s.btn} />
 
         {activeTab === "list" ? (
           <>
@@ -758,7 +764,7 @@ export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManag
               <button
                 className={s.btn}
                 onClick={() => {
-                  if (confirm("确定重置当前作者的下载记录吗？这将清除已下载和失败记录。")) downloadManager.resetState()
+                  if (confirm("确定清除当前作者任务的已下载和失败标记吗？")) downloadManager.resetState()
                 }}
               >
                 重置
@@ -824,7 +830,7 @@ export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManag
                       <li key={index} className={s.logItem}>
                         <span className={s.logTime}>{new Date(log.time).toLocaleTimeString()}</span>
                         <span className={s.logType}>{log.type === "cover" ? "封面" : "内容"}</span>
-                        <span className={s.logDesc}>{log.desc || log.awemeId || log.message}</span>
+                        <span className={s.logDesc}>{log.message}</span>
                         <span className={logStatusClass(log.status)}>{logStatusLabel(log.status)}</span>
                       </li>
                     ))}

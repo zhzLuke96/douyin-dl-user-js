@@ -284,8 +284,8 @@ export class DownloaderLauncher {
     try {
       const res = await DownloaderLauncher.request(url, { method: "POST", headers: { "Content-Type": "text/plain" }, body: data })
       return res.data === `${seq}:3;`
-    } catch (e) {
-      console.error("IDM launch failed", e)
+    } catch {
+      console.error("IDM launch failed")
       return false
     }
   }
@@ -303,8 +303,8 @@ export class DownloaderLauncher {
     try {
       const res = await DownloaderLauncher.request_cors(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(rpcData) })
       return !!res.data?.result
-    } catch (e) {
-      console.error("Aria2 launch failed", e)
+    } catch {
+      console.error("Aria2 launch failed")
       return false
     }
   }
@@ -331,8 +331,8 @@ export class DownloaderLauncher {
         body: formData,
       })
       return !res.data.includes("Add task failed!")
-    } catch (e) {
-      console.warn("BitComet launch may have succeeded despite error", e)
+    } catch {
+      console.warn("BitComet launch may have succeeded despite error")
       return true
     }
   }
@@ -350,8 +350,8 @@ export class DownloaderLauncher {
     try {
       const res = await DownloaderLauncher.request_cors(url, { method: "POST", headers: { "Content-Type": "text/plain;charset=UTF-8" }, body: JSON.stringify(payload) })
       return res.data === "OK"
-    } catch (e) {
-      console.error("ABDM launch failed", e)
+    } catch {
+      console.error("ABDM launch failed")
       return false
     }
   }

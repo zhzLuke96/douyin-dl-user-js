@@ -4,6 +4,9 @@ import { createCSS } from "../../utils/css-in-js"
 import { theme } from "../../utils/theme"
 import { Modal } from "./Modal"
 import { DownloadHistory } from "../../core/download/DownloadHistory"
+import { archiveHistory } from "../../core/download/ArchiveHistory"
+import { archiveBackupName, canChooseArchiveBackup, chooseArchiveBackup, disableArchiveBackup } from "../../core/download/ArchiveBackup"
+import { Downloader } from "../../core/download/Downloader"
 import { runInContext, formatDate } from "../../utils/format"
 import { normalizeBasename, normalizePathSegment } from "../../utils/string"
 import { Config } from "../../core/Config"
@@ -573,20 +576,133 @@ const DownloaderConfigTab = ({ cfg, onChange }: { cfg: any; onChange: () => void
 }
 
 // ========== HistoryTab ==========
+const ArchiveHistoryControls = () => {
+  const [count, setCount] = useState<number>()
+  const [backupName, setBackupName] = useState<string>()
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState("")
+  const input = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    let mounted = true
+    void Promise.all([archiveHistory.count(), archiveBackupName()]).then(
+      ([count, name]) => {
+        if (mounted) {
+          setCount(count)
+          setBackupName(name)
+        }
+      },
+      () => {
+        if (mounted) setMessage("无法打开本地文件记录。")
+      },
+    )
+    return () => {
+      mounted = false
+    }
+  }, [])
+
+  const run = async (action: () => Promise<string>, failure: string) => {
+    setBusy(true)
+    try {
+      setMessage(await action())
+    } catch (error) {
+      const cancelled = error && typeof error === "object" && "name" in error && error.name === "AbortError"
+      setMessage(cancelled ? "已取消。" : failure)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const exportHistory = () =>
+    run(async () => {
+      const json = await archiveHistory.exportJSON()
+      await new Downloader().download_blob(new Blob([json], { type: "application/json" }), "douyin-local-archive.json")
+      return "已发起 JSON 下载。"
+    }, "导出历史失败。")
+
+  const importHistory = (file: File) =>
+    run(async () => {
+      const imported = await archiveHistory.importJSON(await file.text())
+      setCount(await archiveHistory.count())
+      return `已合并 ${imported} 条文件记录。`
+    }, "导入失败，请检查 JSON 格式和浏览器存储。")
+
+  return (
+    <section style={{ marginBottom: theme.spacing.lg }}>
+      <div className={c.flexBetween} style={{ marginBottom: theme.spacing.md }}>
+        <strong>本地文件记录{count === undefined ? "" : `（${count} 条）`}</strong>
+        <div>
+          <button className={c.btn} disabled={busy} onClick={exportHistory}>
+            导出 JSON
+          </button>
+          <button className={c.btn} disabled={busy} onClick={() => input.current?.click()}>
+            导入 JSON
+          </button>
+          <input
+            type="file"
+            accept=".json,application/json"
+            hidden
+            ref={input}
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0]
+              event.currentTarget.value = ""
+              if (file) void importHistory(file)
+            }}
+          />
+        </div>
+      </div>
+      {canChooseArchiveBackup() && (
+        <div>
+          <span>{backupName ? `自动备份到 ${backupName}` : "自动备份已关闭"}</span>{" "}
+          <button
+            className={c.btn}
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                setBackupName(await chooseArchiveBackup())
+                return "已保存备份。本地批次结束或暂停后会更新此文件。"
+              }, "无法保存备份，请选择可写的新文件或之前的本脚本备份。")
+            }
+          >
+            {backupName ? "重选或授权备份文件" : "选择自动备份文件"}
+          </button>
+          {backupName && (
+            <button
+              className={c.btn}
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  await disableArchiveBackup()
+                  setBackupName(undefined)
+                  return "已关闭自动备份。"
+                }, "无法关闭自动备份。")
+              }
+            >
+              关闭自动备份
+            </button>
+          )}
+        </div>
+      )}
+      {message && <div role="status">{message}</div>}
+    </section>
+  )
+}
+
 const HistoryTab = () => {
   const [hist, setHist] = useState<any[]>([])
   useEffect(() => {
     setHist(DownloadHistory.get())
   }, [])
   const clearHist = () => {
-    if (!confirm("确认清空所有下载记录？")) return
+    if (!confirm("确认清空近期下载记录？")) return
     DownloadHistory.clear()
     setHist([])
   }
   return (
     <div>
+      <ArchiveHistoryControls />
       <div className={c.flexBetween} style={{ marginBottom: theme.spacing.md }}>
-        <span style={{ fontWeight: "bold", fontSize: theme.fontSize.sm }}>下载记录（最多50条）</span>
+        <span style={{ fontWeight: "bold", fontSize: theme.fontSize.sm }}>近期下载记录（最多50条）</span>
         {hist.length > 0 && (
           <button className={c.btnDanger} onClick={clearHist}>
             清空
