@@ -5,6 +5,8 @@ import { theme } from "../../utils/theme"
 import type { DownloadType, JobLogEntry, ProfileDownloadManager } from "../../handlers/profile/ProfileDownloadManager"
 import { MediaHandler } from "../../handlers/MediaHandler"
 import { getBestCoverUrl } from "@/handlers/douyin/getBestCoverUrl"
+import { BatchDestinationControls } from "../BatchDestinationControls"
+import { invalidPublicationRange, matchesPublicationRange } from "../../handlers/profile/PublicationRange"
 
 const css = createCSS()
 const s = {
@@ -58,6 +60,15 @@ const s = {
     padding: theme.spacing.md + " " + theme.spacing.xl,
     borderBottom: "1px solid " + theme.colors.borderLight,
     background: theme.colors.bgNav,
+  }),
+  dateFilters: css({
+    display: "flex",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: "8px 12px",
+    padding: "0 16px 10px",
+    colorScheme: "dark",
+    fontSize: "12px",
   }),
   searchInput: css({
     flex: 1,
@@ -422,6 +433,9 @@ const LazyCover = ({ src }: { src?: string }) => {
 
 export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManager: ProfileDownloadManager; onClose: () => void }) => {
   const [snap, setSnap] = useState(() => downloadManager.getSnapshot())
+  const { from, to } = snap.publicationRange
+  const hasDateRange = Boolean(from || to)
+  const invalidDates = invalidPublicationRange(snap.publicationRange)
   const [searchText, setSearchText] = useState("")
   const [typeFilter, setTypeFilter] = useState("all") // 'all' | 'video' | 'album'
   const [statusFilter, setStatusFilter] = useState("all") // 'all' | 'downloaded' | 'not_downloaded' | 'cover_downloaded' | 'cover_not_downloaded'
@@ -505,7 +519,9 @@ export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManag
   }, [snap.jobLog.length])
 
   const filteredList = useMemo(() => {
+    if (invalidDates) return []
     let list = rawMediaList
+    if (hasDateRange) list = list.filter((item) => matchesPublicationRange(item.sortTime, { from, to }))
     if (typeFilter !== "all") list = list.filter((item) => item.type === typeFilter)
     if (statusFilter === "downloaded") list = list.filter((item) => item.downloaded)
     else if (statusFilter === "not_downloaded") list = list.filter((item) => !item.downloaded)
@@ -524,12 +540,15 @@ export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManag
     const keyMap: Record<"time" | "size" | "duration" | "images", string> = { time: "sortTime", size: "sortSize", duration: "sortDuration", images: "sortImages" }
     const sortField = keyMap[sortKey]
     return [...list].sort((a, b) => ((a[sortField] || 0) - (b[sortField] || 0)) * direction)
-  }, [rawMediaList, searchText, typeFilter, statusFilter, sortMode])
+  }, [rawMediaList, searchText, typeFilter, statusFilter, sortMode, hasDateRange, invalidDates, from, to])
 
   const isFilteredAllSelected = filteredList.length > 0 && filteredList.every((item) => item.selected)
 
   const handleSelectAll = (checked: boolean) => {
-    downloadManager.markSelectMany(filteredList.map((item) => item.awemeId), checked)
+    downloadManager.markSelectMany(
+      filteredList.map((item) => item.awemeId),
+      checked,
+    )
   }
 
   const handleSelectRow = (awemeId: string, checked: boolean) => {
@@ -602,6 +621,8 @@ export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManag
           </button>
         </div>
 
+        <BatchDestinationControls manager={downloadManager} />
+
         {activeTab === "list" ? (
           <>
             <div className={s.statsBar}>
@@ -615,6 +636,36 @@ export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManag
 
             <div className={s.filterBar}>
               <input type="text" placeholder="搜索描述..." className={s.searchInput} value={searchText} onInput={(e) => setSearchText((e.target as HTMLInputElement).value)} />
+            </div>
+            <div className={s.dateFilters}>
+              <label>
+                发布日期从{" "}
+                <input
+                  type="date"
+                  className={s.typeFilterSelect}
+                  value={from}
+                  max={to || undefined}
+                  disabled={snap.jobRunning}
+                  onInput={(event) => downloadManager.setPublicationRange({ from: event.currentTarget.value, to })}
+                />
+              </label>
+              <label>
+                至{" "}
+                <input
+                  type="date"
+                  className={s.typeFilterSelect}
+                  value={to}
+                  min={from || undefined}
+                  disabled={snap.jobRunning}
+                  onInput={(event) => downloadManager.setPublicationRange({ from, to: event.currentTarget.value })}
+                />
+              </label>
+              {hasDateRange && (
+                <button className={s.btn} disabled={snap.jobRunning} onClick={() => downloadManager.setPublicationRange({ from: "", to: "" })}>
+                  清除日期
+                </button>
+              )}
+              {hasDateRange && <span role="status">{invalidDates ? "开始日期不能晚于结束日期" : `符合筛选的已加载作品 ${filteredList.length} 项`}</span>}
             </div>
 
             <div className={s.tableContainer}>
@@ -740,7 +791,7 @@ export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManag
 
             <div className={s.actionBar}>
               <button className={s.btn} onClick={() => handleSelectAll(!isFilteredAllSelected)} disabled={filteredList.length === 0}>
-                {isFilteredAllSelected ? "取消全选" : "全选"}
+                {isFilteredAllSelected ? "取消全选" : hasDateRange ? "选中筛选结果" : "全选"}
               </button>
               <select className={s.typeFilterSelect} value={concurrency} onChange={(e) => updateConcurrency(Number((e.target as HTMLSelectElement).value))}>
                 {[1, 2, 3, 4, 5].map((n) => (
@@ -749,16 +800,16 @@ export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManag
                   </option>
                 ))}
               </select>
-              <button className={s.btnPrimary} onClick={() => startJob("content", concurrency)} disabled={snap.counts.selected === 0}>
+              <button className={s.btnPrimary} onClick={() => startJob("content", concurrency)} disabled={snap.counts.selected === 0 || invalidDates}>
                 开始下载
               </button>
-              <button className={s.btn} onClick={() => startJob("cover", concurrency)} disabled={snap.counts.selected === 0}>
+              <button className={s.btn} onClick={() => startJob("cover", concurrency)} disabled={snap.counts.selected === 0 || invalidDates}>
                 下载封面
               </button>
               <button
                 className={s.btn}
                 onClick={() => {
-                  if (confirm("确定重置当前作者的下载记录吗？这将清除已下载和失败记录。")) downloadManager.resetState()
+                  if (confirm("确定清除当前作者任务的已下载和失败标记吗？")) downloadManager.resetState()
                 }}
               >
                 重置
@@ -824,7 +875,7 @@ export const ProfileJobModalApp = ({ downloadManager, onClose }: { downloadManag
                       <li key={index} className={s.logItem}>
                         <span className={s.logTime}>{new Date(log.time).toLocaleTimeString()}</span>
                         <span className={s.logType}>{log.type === "cover" ? "封面" : "内容"}</span>
-                        <span className={s.logDesc}>{log.desc || log.awemeId || log.message}</span>
+                        <span className={s.logDesc}>{log.message}</span>
                         <span className={logStatusClass(log.status)}>{logStatusLabel(log.status)}</span>
                       </li>
                     ))}

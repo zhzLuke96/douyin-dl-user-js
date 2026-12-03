@@ -1,5 +1,6 @@
 import { runInContext } from "../../utils/format"
-import { normalizeBasename, normalizeFilename, normalizePathSegment } from "../../utils/string"
+import { normalizeBasename, normalizeFilename } from "../../utils/string"
+import { formatAuthorDirectory } from "../../utils/authorDirectory"
 
 interface LauncherConfig {
   idmList: Array<{ id: string; default?: boolean; [key: string]: any }>
@@ -72,7 +73,7 @@ export class DownloaderLauncher {
     const authorInfo = media?.authorInfo || {}
     const userId = authorInfo.uid || media?.authorUserId || authorInfo.secUid || "unknown"
     const nickname = authorInfo.nickname || "unknown"
-    const safeUserDir = normalizePathSegment(`${userId}_${nickname}`)
+    const safeUserDir = formatAuthorDirectory(userId, nickname)
     const filename_base = normalizeBasename(filename.replace(/\.[^/.]+$/, ""))
     const mediaType = options.mediaType || (isVideo ? "video" : isImage ? "image" : "other")
     const defaultDir = mediaType === "video" ? `./douyin/${safeUserDir}/videos` : mediaType === "image" ? `./douyin/${safeUserDir}/images` : `./douyin/${safeUserDir}/others`
@@ -284,8 +285,8 @@ export class DownloaderLauncher {
     try {
       const res = await DownloaderLauncher.request(url, { method: "POST", headers: { "Content-Type": "text/plain" }, body: data })
       return res.data === `${seq}:3;`
-    } catch (e) {
-      console.error("IDM launch failed", e)
+    } catch {
+      console.error("IDM launch failed")
       return false
     }
   }
@@ -303,8 +304,8 @@ export class DownloaderLauncher {
     try {
       const res = await DownloaderLauncher.request_cors(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(rpcData) })
       return !!res.data?.result
-    } catch (e) {
-      console.error("Aria2 launch failed", e)
+    } catch {
+      console.error("Aria2 launch failed")
       return false
     }
   }
@@ -331,8 +332,8 @@ export class DownloaderLauncher {
         body: formData,
       })
       return !res.data.includes("Add task failed!")
-    } catch (e) {
-      console.warn("BitComet launch may have succeeded despite error", e)
+    } catch {
+      console.warn("BitComet launch may have succeeded despite error")
       return true
     }
   }
@@ -350,8 +351,8 @@ export class DownloaderLauncher {
     try {
       const res = await DownloaderLauncher.request_cors(url, { method: "POST", headers: { "Content-Type": "text/plain;charset=UTF-8" }, body: JSON.stringify(payload) })
       return res.data === "OK"
-    } catch (e) {
-      console.error("ABDM launch failed", e)
+    } catch {
+      console.error("ABDM launch failed")
       return false
     }
   }

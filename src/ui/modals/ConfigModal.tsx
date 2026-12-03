@@ -4,6 +4,11 @@ import { createCSS } from "../../utils/css-in-js"
 import { theme } from "../../utils/theme"
 import { Modal } from "./Modal"
 import { DownloadHistory } from "../../core/download/DownloadHistory"
+import { archiveHistory } from "../../core/download/ArchiveHistory"
+import { archiveBackupName, canChooseArchiveBackup, chooseArchiveBackup, disableArchiveBackup } from "../../core/download/ArchiveBackup"
+import { Downloader } from "../../core/download/Downloader"
+import { archiveWriteError, batchDestination, type ArchiveDestinationSettings } from "../../core/download/BatchArchive"
+import { ARCHIVE_PATH_FIELDS, ArchivePathError, archivePath } from "../../core/download/ArchivePathTemplate"
 import { runInContext, formatDate } from "../../utils/format"
 import { normalizeBasename, normalizePathSegment } from "../../utils/string"
 import { Config } from "../../core/Config"
@@ -29,7 +34,7 @@ const c = {
     background: theme.colors.bgNav,
     flexShrink: 0,
   }),
-  nav: cssFn({ display: "flex", flexShrink: 0 }),
+  nav: cssFn({ display: "flex", flexWrap: "wrap", minWidth: 0 }),
   actions: cssFn({ display: "flex", alignItems: "center", gap: theme.spacing.sm, padding: theme.spacing.sm + " " + theme.spacing.md }),
   navBtnBase: cssFn({
     padding: theme.spacing.md + " " + theme.spacing.xl,
@@ -573,20 +578,286 @@ const DownloaderConfigTab = ({ cfg, onChange }: { cfg: any; onChange: () => void
 }
 
 // ========== HistoryTab ==========
+const archiveFieldLabels: Record<(typeof ARCHIVE_PATH_FIELDS)[number], string> = {
+  user_dir: "作者 ID 和昵称，用下划线连接",
+  uid: "作者 ID",
+  nickname: "作者昵称",
+  aweme_id: "作品完整 ID",
+  short_id: "作品短 ID",
+  desc: "作品描述，空描述显示「无描述」",
+  create_date_YYYYMMDD: "作品发布日期，格式为年月日",
+}
+
+const ArchiveDestinationTab = () => {
+  const [draft, setDraft] = useState<ArchiveDestinationSettings>()
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState("")
+  useEffect(() => {
+    let mounted = true
+    void batchDestination.read().then(
+      (saved) => {
+        if (mounted) setDraft(saved)
+      },
+      () => {
+        if (mounted) setMessage("无法读取本地保存设置。")
+      },
+    )
+    return () => {
+      mounted = false
+    }
+  }, [])
+  if (!draft) return <p role="status">{message || "正在读取…"}</p>
+  let preview = ""
+  let invalid = ""
+  try {
+    preview = [draft.root?.label || "根目录", ...archivePath(draft.template)].join(" / ")
+  } catch (error) {
+    invalid = error instanceof ArchivePathError ? error.message : "无法预览子目录。"
+  }
+  const run = async (action: () => Promise<string>) => {
+    setBusy(true)
+    try {
+      setMessage(await action())
+    } catch (error) {
+      setMessage(error instanceof ArchivePathError ? error.message : archiveWriteError(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div>
+      <fieldset className={c.fieldset}>
+        <legend className={c.legend}>作者主页批量下载</legend>
+        <label>
+          <input type="checkbox" checked={draft.enabled} disabled={busy} onChange={(event) => setDraft({ ...draft, enabled: event.currentTarget.checked })} />
+          启用本地保存目录
+        </label>
+        <div className={c.row}>
+          <span className={c.label}>保存根目录</span>
+          <div className={c.value}>
+            <span>{draft.root?.label || "尚未授权"}</span>{" "}
+            <button
+              type="button"
+              className={c.btn}
+              disabled={busy || !batchDestination.supported}
+              onClick={() =>
+                void run(async () => {
+                  const root = await batchDestination.chooseRoot(draft.root)
+                  if (!root) return "已取消选择，已保存的配置没有变化。"
+                  setDraft({ ...draft, root, enabled: true })
+                  return "已授权根目录，点击「保存目录设置」启用。"
+                })
+              }
+            >
+              {draft.root ? "更换根目录" : "选择根目录"}
+            </button>
+            {draft.root && batchDestination.supported && (
+              <button
+                type="button"
+                className={c.btn}
+                disabled={busy}
+                onClick={() => void run(async () => ((await batchDestination.authorize(draft.root!)) ? "根目录已重新授权。" : "浏览器未授予根目录的写入权限。"))}
+              >
+                重新授权
+              </button>
+            )}
+          </div>
+        </div>
+        <label className={c.row}>
+          <span className={c.label}>子目录模板</span>
+          <input
+            className={c.input}
+            value={draft.template}
+            placeholder={"作者/${user_dir}"}
+            disabled={busy}
+            onInput={(event) => setDraft({ ...draft, template: event.currentTarget.value })}
+          />
+        </label>
+        <div className={c.hintText}>
+          用 / 或 \ 分隔层级。填「作者」会建立固定名称的目录，填 <code className={c.codeBlock}>{"${nickname}"}</code> 会按作品作者的昵称建立目录。留空时直接保存到根目录。
+        </div>
+        <div className={c.hintText}>
+          多层示例 <code className={c.codeBlock}>{"作者/${user_dir}/${create_date_YYYYMMDD}"}</code>
+        </div>
+        <div className={c.row} aria-live="polite">
+          <span className={c.label}>示例去向</span>
+          <span className={c.value}>{invalid || <code className={c.codeBlock}>{preview}</code>}</span>
+        </div>
+      </fieldset>
+      <button
+        className={c.btnSave}
+        disabled={busy || Boolean(invalid) || (draft.enabled && !draft.root)}
+        onClick={() =>
+          void run(async () => {
+            await batchDestination.save(draft)
+            return "目录设置已保存，后续批次自动使用。"
+          })
+        }
+      >
+        保存目录设置
+      </button>
+      {message && <p role="status">{message}</p>}
+      <h3>可用变量</h3>
+      <table className={c.table}>
+        <thead>
+          <tr>
+            <th className={c.th} scope="col">
+              模板写法
+            </th>
+            <th className={c.th} scope="col">
+              含义
+            </th>
+            <th className={c.th} scope="col">
+              展开示例
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {ARCHIVE_PATH_FIELDS.map((field) => {
+            const expression = "${" + field + "}"
+            return (
+              <tr key={field}>
+                <td className={c.td}>
+                  <code className={c.codeBlock}>{expression}</code>
+                </td>
+                <td className={c.td}>{archiveFieldLabels[field]}</td>
+                <td className={c.td}>{archivePath(expression)[0]}</td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+const ArchiveHistoryControls = () => {
+  const [count, setCount] = useState<number>()
+  const [backupName, setBackupName] = useState<string>()
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState("")
+  const input = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    let mounted = true
+    void Promise.all([archiveHistory.count(), archiveBackupName()]).then(
+      ([count, name]) => {
+        if (mounted) {
+          setCount(count)
+          setBackupName(name)
+        }
+      },
+      () => {
+        if (mounted) setMessage("无法打开本地文件记录。")
+      },
+    )
+    return () => {
+      mounted = false
+    }
+  }, [])
+
+  const run = async (action: () => Promise<string>, failure: string) => {
+    setBusy(true)
+    try {
+      setMessage(await action())
+    } catch (error) {
+      const cancelled = error && typeof error === "object" && "name" in error && error.name === "AbortError"
+      setMessage(cancelled ? "已取消。" : failure)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const exportHistory = () =>
+    run(async () => {
+      const json = await archiveHistory.exportJSON()
+      await new Downloader().download_blob(new Blob([json], { type: "application/json" }), "douyin-local-archive.json")
+      return "已发起 JSON 下载。"
+    }, "导出历史失败。")
+
+  const importHistory = (file: File) =>
+    run(async () => {
+      const imported = await archiveHistory.importJSON(await file.text())
+      setCount(await archiveHistory.count())
+      return `已合并 ${imported} 条文件记录。`
+    }, "导入失败，请检查 JSON 格式和浏览器存储。")
+
+  return (
+    <section style={{ marginBottom: theme.spacing.lg }}>
+      <div className={c.flexBetween} style={{ marginBottom: theme.spacing.md }}>
+        <strong>本地文件记录{count === undefined ? "" : `（${count} 条）`}</strong>
+        <div>
+          <button className={c.btn} disabled={busy} onClick={exportHistory}>
+            导出 JSON
+          </button>
+          <button className={c.btn} disabled={busy} onClick={() => input.current?.click()}>
+            导入 JSON
+          </button>
+          <input
+            type="file"
+            accept=".json,application/json"
+            hidden
+            ref={input}
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0]
+              event.currentTarget.value = ""
+              if (file) void importHistory(file)
+            }}
+          />
+        </div>
+      </div>
+      {canChooseArchiveBackup() && (
+        <div>
+          <span>{backupName ? `自动备份到 ${backupName}` : "自动备份已关闭"}</span>{" "}
+          <button
+            className={c.btn}
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                setBackupName(await chooseArchiveBackup())
+                return "已保存备份。本地批次结束或暂停后会更新此文件。"
+              }, "无法保存备份，请选择可写的新文件或之前的本脚本备份。")
+            }
+          >
+            {backupName ? "重选或授权备份文件" : "选择自动备份文件"}
+          </button>
+          {backupName && (
+            <button
+              className={c.btn}
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  await disableArchiveBackup()
+                  setBackupName(undefined)
+                  return "已关闭自动备份。"
+                }, "无法关闭自动备份。")
+              }
+            >
+              关闭自动备份
+            </button>
+          )}
+        </div>
+      )}
+      {message && <div role="status">{message}</div>}
+    </section>
+  )
+}
+
 const HistoryTab = () => {
   const [hist, setHist] = useState<any[]>([])
   useEffect(() => {
     setHist(DownloadHistory.get())
   }, [])
   const clearHist = () => {
-    if (!confirm("确认清空所有下载记录？")) return
+    if (!confirm("确认清空近期下载记录？")) return
     DownloadHistory.clear()
     setHist([])
   }
   return (
     <div>
+      <ArchiveHistoryControls />
       <div className={c.flexBetween} style={{ marginBottom: theme.spacing.md }}>
-        <span style={{ fontWeight: "bold", fontSize: theme.fontSize.sm }}>下载记录（最多50条）</span>
+        <span style={{ fontWeight: "bold", fontSize: theme.fontSize.sm }}>近期下载记录（最多50条）</span>
         {hist.length > 0 && (
           <button className={c.btnDanger} onClick={clearHist}>
             清空
@@ -631,6 +902,7 @@ const HistoryTab = () => {
 const tabs = [
   { id: "settings", title: "基本设置", Comp: SettingsTab },
   { id: "downloader", title: "下载器配置", Comp: DownloaderConfigTab },
+  { id: "archive", title: "本地保存目录", Comp: ArchiveDestinationTab },
   { id: "history", title: "下载历史", Comp: HistoryTab },
 ]
 

@@ -2,6 +2,20 @@ import { ImageProcessor } from "./ImageProcessor"
 import { Config } from "../Config"
 import { DownloaderLauncher } from "./DownloaderLauncher"
 import { normalizeBasename, normalizeFilename } from "../../utils/string"
+import { archiveWriteError, type ArchiveSink } from "./BatchArchive"
+
+interface DownloadOptions {
+  silent?: boolean
+  media?: any
+  mediaType?: "video" | "image"
+  archiveSink?: ArchiveSink
+}
+
+interface DownloadOutcome {
+  ok: boolean
+  error_msg: string
+  saveFailed?: boolean
+}
 
 interface DownloadResult {
   ok: boolean
@@ -181,7 +195,7 @@ export class Downloader {
    * 2. 如果是 webp 图片，尝试转为 png 图片
    * 3. 下载 blob
    */
-  async download_using_browser(url: string, filename_input: string, options: { mediaType?: "video" | "image" } = {}): Promise<{ ok: boolean; error_msg: string }> {
+  async download_using_browser(url: string, filename_input: string, options: DownloadOptions = {}): Promise<DownloadOutcome> {
     let blob: Blob | undefined
     let filename: string | undefined
     try {
@@ -189,6 +203,9 @@ export class Downloader {
       if (!result.ok) return { ok: false, error_msg: result.error_msg || "预下载失败" }
       filename = result.filename
       blob = result.blob
+      if (options.archiveSink && (!blob?.size || /^(text\/|application\/(json|xml)(;|$))/i.test(blob.type))) {
+        return { ok: false, error_msg: "媒体响应为空或格式无效" }
+      }
       // 压缩图片
       const { blob: new_blob, outputType } = await this.download_postprocess(blob!, result.content_type ?? "", {
         isImage: result.isImage,
@@ -199,17 +216,19 @@ export class Downloader {
       if (outputType === "image/png") filename = result.filename_base + ".png"
       else if (outputType === "image/jpeg") filename = result.filename_base + ".jpeg"
       else if (outputType === "image/webp") filename = result.filename_base + ".webp"
-    } catch (error) {
-      console.error("[dy-dl]预下载异常", error)
+    } catch {
+      if (!options.archiveSink) console.error("[dy-dl]预下载异常")
       return { ok: false, error_msg: "预下载异常" }
     }
     if (blob && filename) {
       try {
         // 下载处理后的 blob
-        await this.download_blob(blob, filename)
+        if (options.archiveSink) await options.archiveSink(blob, filename)
+        else await this.download_blob(blob, filename)
         return { ok: true, error_msg: "" }
       } catch (error) {
-        console.error("[dy-dl]下载blob失败", error)
+        if (options.archiveSink) return { ok: false, error_msg: archiveWriteError(error), saveFailed: true }
+        console.error("[dy-dl]下载blob失败")
         return { ok: false, error_msg: "下载失败" }
       }
     }
@@ -219,7 +238,8 @@ export class Downloader {
   /**
    * 根据配置使用不同的下载器
    */
-  async download_one_url(url: string, filename_input: string, options: { media?: any; mediaType?: "video" | "image" } = {}): Promise<{ ok: boolean; error_msg: string }> {
+  async download_one_url(url: string, filename_input: string, options: DownloadOptions = {}): Promise<DownloadOutcome> {
+    if (options.archiveSink) return this.download_using_browser(url, filename_input, options)
     const { using_downloader, downloader_config } = Config.global.features
     switch (using_downloader) {
       case "browser":
@@ -232,8 +252,8 @@ export class Downloader {
         try {
           const meta = await this.prepare_filename(url, filename_input, options)
           resolvedFilename = meta.filename
-        } catch (e) {
-          console.warn("[dy-dl] prepare_filename failed, using input filename", e)
+        } catch {
+          console.warn("[dy-dl] prepare_filename failed, using input filename")
         }
         const launcher = new DownloaderLauncher({
           idmList: [{ id: downloader_config.idm?.id || "1" }],
@@ -273,12 +293,7 @@ export class Downloader {
   /**
    * 下载文件，根据所有 url 逐一尝试下载
    */
-  async download_file_with_error(
-    source: string,
-    filename_input = "",
-    fallback_src: string[] = [],
-    options: { silent?: boolean; media?: any; mediaType?: "video" | "image" } = {},
-  ): Promise<{ ok: boolean; error_msg: string }> {
+  async download_file_with_error(source: string, filename_input = "", fallback_src: string[] = [], options: DownloadOptions = {}): Promise<DownloadOutcome> {
     let url_sources = [source, ...fallback_src].filter((x) => typeof x === "string" && x.length > 0)
     url_sources = Array.from(new Set(url_sources))
     let error_msg = ""
@@ -286,6 +301,7 @@ export class Downloader {
       const r = await this.download_one_url(url, filename_input, options)
       error_msg = error_msg || r.error_msg
       if (r.ok) return { ok: true, error_msg: "" }
+      if (r.saveFailed) return r
     }
     // 所有尝试都失败时弹出提示
     if (!options.silent) {
@@ -294,12 +310,7 @@ export class Downloader {
     return { ok: false, error_msg }
   }
 
-  async download_file(
-    source: string,
-    filename_input = "",
-    fallback_src: string[] = [],
-    options: { silent?: boolean; media?: any; mediaType?: "video" | "image" } = {},
-  ): Promise<boolean> {
+  async download_file(source: string, filename_input = "", fallback_src: string[] = [], options: DownloadOptions = {}): Promise<boolean> {
     return (await this.download_file_with_error(source, filename_input, fallback_src, options)).ok
   }
 }

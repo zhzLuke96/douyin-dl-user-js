@@ -1,8 +1,12 @@
 import { Emitter } from "../../core/Emitter"
+import { ArchiveSettingsUnavailable, archiveWriteError, batchDestination, type ArchiveBatch } from "../../core/download/BatchArchive"
+import { ArchivePathError } from "../../core/download/ArchivePathTemplate"
+import { backupArchiveAfterBatch } from "../../core/download/ArchiveBackup"
 import { ProfileDownloadState, type ProfileState } from "../../core/download/ProfileDownloadState"
 import { throttle } from "../../utils/performance"
 import type { MediaHandler } from "../MediaHandler"
 import type { ProfileDataService } from "./ProfileDataService"
+import { invalidPublicationRange, matchesPublicationRange, type PublicationRange } from "./PublicationRange"
 
 /** 事件定义（供外部订阅） */
 interface Events extends Record<string, any[]> {
@@ -23,8 +27,6 @@ export type JobItemStatus = "pending" | "running" | "success" | "failed"
 export interface JobLogEntry {
   time: number
   type: DownloadType
-  awemeId: string
-  desc: string
   status: JobLogStatus
   message: string
 }
@@ -48,6 +50,8 @@ interface FailedItem {
 }
 
 export class ProfileDownloadManager extends Emitter<Events> {
+  readonly destination = batchDestination
+  private pausedArchive?: ArchiveBatch
   mediaHandler: MediaHandler
   dataService: ProfileDataService
   jobState: ReturnType<(typeof ProfileDownloadState)["create_default"]> | null = null
@@ -62,6 +66,7 @@ export class ProfileDownloadManager extends Emitter<Events> {
   private _itemStatus: Record<string, JobItemStatus> = {}
   /** 选中的媒体 */
   selectedIds = new Set<string>()
+  private publicationRange: PublicationRange = { from: "", to: "" }
   private collect_timer: ReturnType<typeof setInterval> | null = null
   private _loadPromise: Promise<ProfileState | null> | null = null
   private _loadProfileKey = ""
@@ -139,8 +144,10 @@ export class ProfileDownloadManager extends Emitter<Events> {
   }
 
   private _clearSessionState() {
+    this.pausedArchive = undefined
     this.jobLog = []
     this.selectedIds.clear()
+    this.publicationRange = { from: "", to: "" }
     this._itemStatus = {}
     this.currentDownloadType = "content"
     this._concurrency = 1
@@ -162,12 +169,10 @@ export class ProfileDownloadManager extends Emitter<Events> {
     return run
   }
 
-  private _push_log(status: JobLogStatus, message: string, media?: any, type: DownloadType = this.currentDownloadType) {
+  private _push_log(status: JobLogStatus, message: string) {
     this.jobLog.push({
       time: Date.now(),
-      type,
-      awemeId: media?.awemeId || "",
-      desc: media?.desc || "",
+      type: this.currentDownloadType,
       status,
       message,
     })
@@ -224,7 +229,24 @@ export class ProfileDownloadManager extends Emitter<Events> {
     }
   }
 
+  setPublicationRange(range: PublicationRange) {
+    if (this.jobRunning) return
+    this.publicationRange = range
+    if (!invalidPublicationRange(range)) {
+      for (const id of this.selectedIds) {
+        if (!this._matchesPublication(id)) this.selectedIds.delete(id)
+      }
+    }
+    this.emit("stateChanged", this)
+    this.emit("countsUpdated", this.getCounts())
+  }
+
+  private _matchesPublication(id: string): boolean {
+    return matchesPublicationRange(this.dataService.feedMediaCache.get(id)?.createTime, this.publicationRange)
+  }
+
   markSelect(awemeId: string, selected: boolean) {
+    if (selected && !this._matchesPublication(awemeId)) return
     const changed = selected ? !this.selectedIds.has(awemeId) : this.selectedIds.has(awemeId)
     if (selected) this.selectedIds.add(awemeId)
     else this.selectedIds.delete(awemeId)
@@ -238,7 +260,7 @@ export class ProfileDownloadManager extends Emitter<Events> {
     let changed = false
     for (const awemeId of ids) {
       const has = this.selectedIds.has(awemeId)
-      if (selected && !has) {
+      if (selected && !has && this._matchesPublication(awemeId)) {
         this.selectedIds.add(awemeId)
         changed = true
       } else if (!selected && has) {
@@ -254,13 +276,19 @@ export class ProfileDownloadManager extends Emitter<Events> {
 
   markSelectAll(selected: boolean) {
     if (!selected) this.selectedIds.clear()
-    else this.jobState?.knownIds?.forEach((id) => this.selectedIds.add(id))
+    else
+      this.jobState?.knownIds?.forEach((id) => {
+        if (this._matchesPublication(id)) this.selectedIds.add(id)
+      })
     this.emit("stateChanged", this)
     this.emit("countsUpdated", this.getCounts())
   }
 
   isSelectAll(): boolean {
-    return this.selectedIds.size === this.jobState?.knownIds?.length
+    const known = this.jobState?.knownIds
+    if (!known) return false
+    const eligible = this.publicationRange.from || this.publicationRange.to ? known.filter((id) => this._matchesPublication(id)) : known
+    return eligible.length > 0 && eligible.every((id) => this.selectedIds.has(id))
   }
 
   _isFeedSelected(awemeId: string): boolean {
@@ -340,6 +368,7 @@ export class ProfileDownloadManager extends Emitter<Events> {
       profileName,
       statusLabel,
       counts,
+      publicationRange: { ...this.publicationRange },
       jobLog: this.jobLog.slice(),
       downloadType: this.currentDownloadType,
       concurrency: this._concurrency,
@@ -360,6 +389,7 @@ export class ProfileDownloadManager extends Emitter<Events> {
     this._concurrency = 1
     this._itemStatus = {}
     this.jobState = ProfileDownloadState.create_default(profile)
+    this.publicationRange = { from: "", to: "" }
     this._loadPromise = null
     this._loadProfileKey = ""
     await this.collect()
@@ -384,11 +414,12 @@ export class ProfileDownloadManager extends Emitter<Events> {
   resumeJob() {
     if (this.jobRunning) return
     if (this.jobState?.status !== "paused") return
-    return this.startJob(this.currentDownloadType, this._concurrency)
+    return this.startJob(this.currentDownloadType, this._concurrency, true)
   }
 
   // 结束当前下载阶段，回到选择阶段
   async endJob() {
+    this.pausedArchive = undefined
     if (this.jobRunning) this.jobStopRequested = true
     this.jobEndRequested = true
     if (this.jobState?.profileKey) {
@@ -401,26 +432,44 @@ export class ProfileDownloadManager extends Emitter<Events> {
   }
 
   // 启动下载循环（由外部调用，这里只做前置准备）
-  async startJob(downloadType: DownloadType = this.currentDownloadType, concurrency = 1) {
+  async startJob(downloadType: DownloadType = this.currentDownloadType, concurrency = 1, resume = false) {
     if (!this.dataService.isProfilePage()) throw new Error("请在作者主页中使用全量下载。")
     await this._ensureJobState()
     if (this.jobRunning) return
+    if (invalidPublicationRange(this.publicationRange)) throw new Error("开始日期不能晚于结束日期。")
     if (this.mediaHandler.downloading) throw new Error("当前已有下载任务在进行中。")
     const releaseLock = this.mediaHandler._flag_start_download()
-    const resuming = this.jobState?.status === "paused" && downloadType === this.currentDownloadType
+    const resuming = resume && this.jobState?.status === "paused" && downloadType === this.currentDownloadType
     if (!resuming) this.jobLog = []
     this.currentDownloadType = downloadType
     this._concurrency = this._normalizeConcurrency(concurrency)
     this.jobRunning = true
     this.jobStopRequested = false
     this.jobEndRequested = false
-    this.emit("jobStarted")
-    this._push_log("info", resuming ? "继续下载" : "开始下载")
-    if (resuming) this.emit("jobResumed")
     this.emit("stateChanged", this)
     try {
-      await this._runDownloadLoop()
+      const destination = await this.destination.batch(this.destination.forceNextBatch).catch((error) => {
+        if (!(error instanceof ArchiveSettingsUnavailable)) throw error
+        return confirm(error.message + "是否仅对本批使用原下载方式？") ? undefined : false
+      })
+      if (destination === false) return
+      const sameDestination = destination && destination.directory.id === this.pausedArchive?.directory.id && destination.template === this.pausedArchive.template
+      const archive = resuming && sameDestination ? this.pausedArchive : destination
+      this.pausedArchive = archive
+      this.destination.forceNextBatch = false
+      this.emit("jobStarted")
+      this._push_log("info", resuming ? "继续下载" : "开始下载")
+      if (resuming) this.emit("jobResumed")
+      try {
+        await this._runDownloadLoop(archive)
+      } finally {
+        if (archive) {
+          const message = await backupArchiveAfterBatch()
+          if (message) this._push_log("info", message)
+        }
+      }
     } finally {
+      if (this.jobState?.status !== "paused") this.pausedArchive = undefined
       this.jobRunning = false
       this.jobStopRequested = false
       this.jobEndRequested = false
@@ -429,7 +478,7 @@ export class ProfileDownloadManager extends Emitter<Events> {
     }
   }
 
-  private async _runDownloadLoop() {
+  private async _runDownloadLoop(archive?: ArchiveBatch) {
     const profile = this.dataService.getProfileContext()
     if (!profile) throw new Error("无法获取作者信息。")
     await this._ensureJobState(profile)
@@ -440,15 +489,15 @@ export class ProfileDownloadManager extends Emitter<Events> {
     await this._saveJobState()
     this.emit("stateChanged", this)
 
-    // 获取所有选中但尚未成功下载的作品ID
+    // 本地批次按目标目录核验逐文件记录，原下载方式仍使用作者任务状态。
     const downloadType = this.currentDownloadType
     const downloadedIds = downloadType === "cover" ? this.jobState.coverDownloadedIds || [] : this.jobState.downloadedIds || []
     const failedItems = downloadType === "cover" ? this.jobState.coverFailedItems || {} : this.jobState.failedItems || {}
     const downloadedSet = new Set(downloadedIds)
     const failedSet = new Set(Object.keys(failedItems))
-    const selectedIdsArray = Array.from(this.selectedIds)
-    const pendingIds = selectedIdsArray.filter((id) => !downloadedSet.has(id) || failedSet.has(id))
-    this._itemStatus = this._deriveItemStatuses()
+    const selectedIdsArray = [...this.selectedIds].filter((id) => this._matchesPublication(id))
+    const pendingIds = archive ? selectedIdsArray : selectedIdsArray.filter((id) => !downloadedSet.has(id) || failedSet.has(id))
+    this._itemStatus = archive ? Object.fromEntries(pendingIds.map((id) => [id, "pending"])) : this._deriveItemStatuses()
     this.emit("stateChanged", this)
 
     if (pendingIds.length === 0) {
@@ -466,7 +515,7 @@ export class ProfileDownloadManager extends Emitter<Events> {
     // 按本次任务并发数下载选中的作品
     const concurrency = this._concurrency
     this._push_log("info", `并发数：${concurrency}`)
-    await this._runConcurrentWorkers(pendingIds, downloadType, concurrency)
+    await this._runConcurrentWorkers(pendingIds, downloadType, concurrency, archive)
     if (!this.jobState) return
     if (this.jobStopRequested) {
       this.jobState.status = this.jobEndRequested ? "idle" : "paused"
@@ -479,20 +528,19 @@ export class ProfileDownloadManager extends Emitter<Events> {
     if (this.jobState.status === "completed") this.jobState.completedAt = Date.now()
     await this._saveJobState()
     if (this.jobState.status === "completed") {
-      this._push_log("info", "下载完成")
+      this._push_log("info", pendingIds.some((id) => this._itemStatus[id] === "failed") ? "批次结束，仍有失败项，可重新选择后重试。" : "下载完成")
       this.emit("jobCompleted")
     }
     this.emit("stateChanged", this)
   }
 
-  private async _downloadOne(awemeId: string, downloadType: DownloadType): Promise<void> {
+  private async _downloadOne(awemeId: string, downloadType: DownloadType, archive?: ArchiveBatch): Promise<void> {
     if (this.jobStopRequested) return
     const media = this.dataService.feedMediaCache.get(awemeId)
     if (!media) {
       const fakeMedia = { awemeId, desc: "未缓存" }
-      console.warn("[dy-dl] 缓存中未找到作品", awemeId)
       this._itemStatus[awemeId] = "failed"
-      this._push_log("failed", "缓存中未找到作品，已标记失败", fakeMedia)
+      this._push_log("failed", "缓存中未找到作品，已标记失败")
       this.markFailed(fakeMedia, "cache_miss", downloadType, "缓存中未找到作品")
       await this._saveJobState()
       this.emit("stateChanged", this)
@@ -501,28 +549,18 @@ export class ProfileDownloadManager extends Emitter<Events> {
     }
     this._itemStatus[awemeId] = "running"
     this.emit("stateChanged", this)
-    this._push_log("running", "开始下载", media)
-    // 执行下载（复用 mediaHandler 的下载逻辑）
-    const result =
-      downloadType === "cover"
-        ? await this.mediaHandler._download_cover_logic(media, { alertOnFail: false })
-        : await this.mediaHandler._download_media_logic(media, {
-            toastTarget: null,
-            toast: { update: () => {} },
-            toastPrefix: "批量下载",
-            alertOnFail: false,
-            addHistory: true,
-          })
+    this._push_log("running", "开始下载")
+    const result = await this._downloadMedia(media, downloadType, archive)
     const reason = result?.reason || (downloadType === "cover" ? "cover_download_failed" : "download_failed")
-    const errorMessage = result?.message || result?.error_msg || reason
+    const errorMessage = result?.message || reason
     if (result?.ok) {
       this._itemStatus[awemeId] = "success"
       this.markDownloaded(media, downloadType)
-      this._push_log("success", "下载成功", media)
+      this._push_log("success", "下载成功")
     } else {
       this._itemStatus[awemeId] = "failed"
       this.markFailed(media, reason, downloadType, errorMessage)
-      this._push_log("failed", "下载失败：" + errorMessage, media)
+      this._push_log("failed", "下载失败：" + errorMessage)
     }
     await this._saveJobState()
     this.emit("stateChanged", this)
@@ -531,7 +569,28 @@ export class ProfileDownloadManager extends Emitter<Events> {
     await new Promise((r) => setTimeout(r, 500))
   }
 
-  private async _runConcurrentWorkers(pendingIds: string[], downloadType: DownloadType, concurrency: number): Promise<void> {
+  private async _downloadMedia(media: any, downloadType: DownloadType, archive?: ArchiveBatch) {
+    if (archive) {
+      try {
+        archive = await archive.forMedia(media)
+      } catch (error) {
+        const message = error instanceof ArchivePathError ? error.message : "无法打开或建立保存子目录。" + archiveWriteError(error)
+        return { ok: false, reason: "download_failed", message }
+      }
+    }
+    return downloadType === "cover"
+      ? this.mediaHandler._download_cover_logic(media, { alertOnFail: false, archive })
+      : this.mediaHandler._download_media_logic(media, {
+          toastTarget: null,
+          toast: { update: () => {} },
+          toastPrefix: "批量下载",
+          alertOnFail: false,
+          addHistory: true,
+          archive,
+        })
+  }
+
+  private async _runConcurrentWorkers(pendingIds: string[], downloadType: DownloadType, concurrency: number, archive?: ArchiveBatch): Promise<void> {
     let cursor = 0
     const worker = async () => {
       while (!this.jobStopRequested) {
@@ -539,14 +598,13 @@ export class ProfileDownloadManager extends Emitter<Events> {
         if (index >= pendingIds.length) return
         const awemeId = pendingIds[index]
         try {
-          await this._downloadOne(awemeId, downloadType)
-        } catch (error) {
+          await this._downloadOne(awemeId, downloadType, archive)
+        } catch {
           const media = this.dataService.feedMediaCache.get(awemeId)
           const fallbackMedia = { awemeId, desc: "下载异常" }
-          const errorMessage = error instanceof Error ? error.message : String(error)
-          console.error("[dy-dl] 批量下载任务异常", error)
+          const errorMessage = "处理作品时发生异常，请重试。"
           this._itemStatus[awemeId] = "failed"
-          this._push_log("failed", "下载异常：" + errorMessage, media || fallbackMedia)
+          this._push_log("failed", "下载异常：" + errorMessage)
           this.markFailed(media || fallbackMedia, "unexpected_error", downloadType, errorMessage)
           await this._saveJobState()
           this.emit("stateChanged", this)
